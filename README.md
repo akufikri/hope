@@ -1,8 +1,227 @@
-# Hope — Build more. Consume less.
-Hope is a proposed branded open-source, local-first Android build orchestration engine powered by Blood and Rust. Its mission is to keep developer machines responsive under concurrent builds, not to promise faster compilation in every case.
+<h1 align="center">Hope</h1>
 
-## Reading order
-Start with BRD, PRD, TRD and CORE, then SPEC and SPEC-TASK. Consult BENCHMARK-SPEC and BLOOD-FEASIBILITY before implementing production functionality. SECURITY, IPC-PROTOCOL and RECOVERY-ARCH define cross-cutting invariants.
+<p align="center"><strong>Build more. Consume less.</strong></p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/akufikri/hope"><img src="https://img.shields.io/badge/status-pre--alpha-orange.svg" alt="Status: pre-alpha"></a>
+  <a href="core/rust/Cargo.toml"><img src="https://img.shields.io/badge/Rust-workspace-orange.svg" alt="Rust workspace"></a>
+  <a href="core/blood/workspace.blood"><img src="https://img.shields.io/badge/Blood-0.0.23-blue.svg" alt="Blood 0.0.23"></a>
+</p>
+
+Hope is a proposed local-first Android build orchestration engine for
+resource-constrained developer machines (8–16 GiB), powered by Blood and Rust.
+Its mission is to keep developer machines responsive under concurrent builds,
+not to promise faster compilation in every case. All execution is local: there
+is no mandatory cloud, telemetry, frontend, or HTTP backend.
+
+## Contents
+
+- [Status](#status)
+- [Architecture](#architecture)
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [CLI usage](#cli-usage)
+- [Repository layout](#repository-layout)
+- [Verification](#verification)
+- [Current limits](#current-limits)
+- [Contributing workflow](#contributing-workflow)
+- [Security reporting](#security-reporting)
+- [License](#license)
 
 ## Status
-Draft v0.1; no implementation or benchmark results are included. Apache-2.0 is proposed, not yet adopted. Hope is the confirmed working name; trademark availability has not been checked. All numeric targets are hypotheses. No mandatory cloud, telemetry, frontend or HTTP backend.
+
+Early research / pre-alpha implementation, verified against fixtures only. No
+production claim is made and no real Android SDK/Gradle smoke has been run yet.
+Design documents in `docs/` are local-only design material and are not tracked
+in git in this repository state.
+
+## Architecture
+
+```text
+hope build / hope sessions / hope doctor  (Blood CLI, Unix socket client)
+        |
+        v
+Hope Rust coordinator  (singleton per user, Unix domain socket, SQLite journal)
+  - IPC v1 framing (4-byte BE length + JSON, max 1 MiB)
+  - resource governor (reservations, capacity, pressure hysteresis)
+  - process supervisor (argv only, process group, identity-checked cancel)
+  - telemetry (macOS sampling, honest null unknowns)
+  - state journal, startup recovery, bounded/redacted logs
+  - artifact verification (apksigner / jarsigner)
+  - RN/Expo adapter (detect -> Gradle plan -> discover artifacts)
+  - BLAKE3 content-addressed cache primitives (standalone)
+        |
+        v  framed stdio (protocol/policy-worker-v1.md)
+Blood policy worker  (hope_policy: pure scheduler proposals)
+```
+
+- **Rust core (`core/rust`)**: authoritative owner of reservations, processes,
+  state, and the Unix socket. Crates: `hope-ipc`, `hope-telemetry`,
+  `hope-process`, `hope-governor`, `hope-state`, `hope-adapters`,
+  `hope-artifact`, `hope-cache`, `hope-coordinator` (plus `hope-client`).
+- **Blood core (`core/blood`)**: pure demand planner (`hope_planner`), pure
+  admission scheduler (`hope_scheduler`), framed stdio policy worker
+  (`hope-policy`), and the `hope` CLI (`hope`).
+- **Adapter contract (`adapters/README.md`)**: read-only RN/Expo detection,
+  toolchain resolution, Gradle plan mapping, and artifact discovery; no source
+  mutation, no Expo prebuild, no installs.
+- **Protocols (`protocol/`)**: `ipc-v1.md` (local Unix-socket contract) and
+  `policy-worker-v1.md` (framed stdio worker contract).
+
+## Quick start
+
+Rust workspace:
+
+```bash
+cd core/rust
+cargo build
+cargo test
+```
+
+Blood workspace (requires the `blood` compiler, 0.0.23):
+
+```bash
+cd core/blood
+blood check
+blood test --engine native
+blood build hope_policy.main -o policy/hope-policy
+blood build hope_cli.main -o cli/hope
+```
+
+End-to-end harnesses from the repository root:
+
+```bash
+./tests/e2e_core.sh   # Rust coordinator + socket IPC + fake policy worker
+./tests/e2e_full.sh   # real coordinator + real Blood policy worker + Blood CLI
+```
+
+Run the coordinator and drive it with the client helper:
+
+```bash
+cargo run --manifest-path core/rust/Cargo.toml -p hope-coordinator -- --home /tmp/hope-home
+cargo run --manifest-path core/rust/Cargo.toml -p hope-coordinator --bin hope-client -- --home /tmp/hope-home hello
+cargo run --manifest-path core/rust/Cargo.toml -p hope-coordinator --bin hope-client -- --home /tmp/hope-home session.list '{}'
+```
+
+Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
+`<home>/run` (`0700`, socket/lock `0600`) and `<home>/state` (`0700`, journal
+`0600`).
+
+## Requirements
+
+- macOS arm64 (primary verified environment)
+- Rust stable toolchain with `cargo` (built with `rustc 1.100.1` / `cargo 1.100.1`)
+- Blood compiler `0.0.23` on `PATH` for `core/blood` and `tests/e2e_full.sh`
+- Python 3 for the fake policy workers in `tests/e2e_core.sh`
+- `jq` for the e2e harnesses
+
+## CLI usage
+
+The `hope` CLI (`core/blood/cli/hope`) connects to an already-running
+coordinator; it does not start one. Socket selection: `--socket PATH`, then
+`--home DIR`, then `$HOPE_HOME`, then `$HOME/.hope`.
+
+```sh
+hope doctor
+hope build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] \
+           [--priority low|normal|high|critical] [--workspace PATH]
+hope sessions list
+hope sessions pause SESSION_ID
+hope sessions resume SESSION_ID
+hope sessions cancel SESSION_ID
+hope report SESSION_ID [--format json|text]
+hope governor snapshot
+```
+
+`hope top`/`benchmark` and `governor set` are intentionally unsupported and exit 2
+rather than fabricate results. Secret-looking flags (password, token, keystore,
+signing keys, etc.) are rejected before dispatch with exit 2; signing secrets
+are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
+3 environment/connect failure or unsupported project/toolchain, 4 build
+failure, 5 verification failure, 6 cancellation, 7 coordinator/protocol error.
+
+## Repository layout
+
+```text
+core/rust/          Rust workspace (IPC, telemetry, process, governor, state,
+                    adapters, artifact, cache, coordinator + hope-client)
+core/blood/         Blood workspace (planner, scheduler, policy worker, CLI, spike)
+adapters/           Framework adapter contract and fixture notes
+protocol/           IPC v1 and policy-worker v1 protocol specifications
+fixtures/           Fake toolchain (SDK/JDK/apksigner/jarsigner), fake RN/Expo
+                    projects and fake policy workers
+tests/              e2e_core.sh and e2e_full.sh end-to-end harnesses
+docs/               Local design documents (ignored by git in this repo state)
+```
+
+## Verification
+
+Observed on this checkout (macOS arm64, `blood 0.0.23`):
+
+- `cd core/rust && cargo build && cargo test`: 144 Rust tests pass.
+- `cd core/blood && blood check && blood test --engine native`: 39/39 Blood
+  tests pass.
+- `./tests/e2e_core.sh`: 12 PASS (real coordinator binary over Unix socket IPC,
+  fake Gradle/SDK/JDK fixtures, fake policy workers).
+- `./tests/e2e_full.sh`: 19 PASS (real coordinator + real Blood policy worker +
+  real Blood CLI; covers doctor, APK/AAB builds, failure and verification exit
+  codes, cancellation, sessions/control, reports, concurrent admission under
+  capacity pressure, and crash/restart recovery).
+
+All execution tests use the fake toolchain in `fixtures/`. No real Android
+SDK/JDK/Gradle toolchain has been exercised yet.
+
+## Current limits
+
+- **Fixtures only:** no real Android SDK/Gradle smoke; toolchain resolution
+  checks `platforms/*/android.jar` and JDK/verifier presence only. AAB
+  verification uses `jarsigner -verify -strict`; no bundletool validation.
+- **macOS-first:** telemetry is macOS-only; non-macOS returns an honest
+  all-unknown stub. Linux code paths compile by inspection but are untested.
+- **Cache standalone:** `hope-cache` BLAKE3 CAS primitives exist but are not
+  wired into Gradle execution; Gradle's own caches remain the MVP cache.
+- **Governor:** no automatic cancellation at Critical pressure (admission
+  closes and reports maintenance deferred); disk admission is re-checked at
+  reservation time, not a durable reservation.
+- **Pause/resume:** only `QUEUED` sessions can be paused; running builds are
+  never SIGSTOPped.
+- **Workspace lock:** exclusive per canonical workspace path; isolated output
+  directories are not supported.
+- **Process supervision:** no `pidfd` on macOS (small identity-check/signal
+  TOCTOU window); escaped setsid daemons that outlive their parent before any
+  scan cannot be attributed.
+- **Logs:** in-memory bounded tail per session (not persisted); redaction
+  covers secret-named environment values and configured extras, not arbitrary
+  secrets printed from files.
+- **Policy worker:** one process per coordinator, no hot-reload; failures close
+  admission unless the explicit Rust fallback flag is enabled.
+- **Planner/scheduler constants** (demand margins, priority weights, aging) are
+  provisional heuristics, not benchmarked measurements.
+- **Not implemented yet:** `hope top`, `hope benchmark`, `governor set`,
+  Flutter/Kotlin adapters, Linux/procfs telemetry, Windows support, and a TUI.
+
+## Contributing workflow
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
+Every change goes through a new branch from up-to-date `main` and a pull
+request; do not push development changes directly to `main`.
+
+```bash
+git switch main
+git pull --ff-only
+git switch -c feat/<short-slug>   # or fix/, docs/, refactor/
+```
+
+## Security reporting
+
+Please report vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/akufikri/hope/security/advisories/new)
+rather than public issues. See [`SECURITY.md`](SECURITY.md) for reporting
+scope, the current security model, and research expectations.
+
+## License
+
+Hope is licensed under the Apache License, Version 2.0; see [`LICENSE`](LICENSE).
+The design docs list Apache-2.0 as the proposed license with legal review still
+pending; the repository now ships the standard Apache-2.0 license text.
