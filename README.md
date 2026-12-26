@@ -93,8 +93,9 @@ blood build hope_cli.main -o cli/hope
 End-to-end harnesses from the repository root:
 
 ```bash
-./tests/e2e_core.sh   # Rust coordinator + socket IPC + fake policy worker
-./tests/e2e_full.sh   # real coordinator + real Blood policy worker + Blood CLI
+./tests/e2e_core.sh          # Rust coordinator + socket IPC + fake policy worker
+./tests/e2e_full.sh          # real coordinator + real Blood policy worker + Blood CLI
+./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
 ```
 
 Run the coordinator and drive it with the client helper:
@@ -115,10 +116,14 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
 - Rust stable toolchain with `cargo` (built with `rustc 1.100.1` / `cargo 1.100.1`)
 - Blood compiler `0.0.23` on `PATH` for `core/blood` and `tests/e2e_full.sh`
 - Python 3 for the fake policy workers and fixture checks in the e2e harnesses
-- `jq` for the e2e harnesses
+- `jq` and `unzip` for the e2e harnesses
 - Flutter SDK executable on `PATH`, `$HOPE_FLUTTER`, or passed with `--flutter`
   only when building Flutter projects (Kotlin Android projects use their root
   `gradlew`; Hope never installs SDKs/toolchains)
+- For `tests/e2e_real_toolchain.sh`: real Android SDK with `platforms/android-36`
+  and `build-tools/36.0.0`, JDK 17+ (`bin/java`, `bin/jarsigner`), Gradle 8.14
+  on `PATH` to generate wrappers, and network/warm caches for Gradle 8.14,
+  AGP 8.12.0 and Kotlin plugin 2.2.21
 
 ## CLI usage
 
@@ -163,24 +168,35 @@ docs/               Local design documents (ignored by git in this repo state)
 
 Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
-- `cd core/rust && cargo build && cargo test`: 149 Rust tests pass.
+- `cd core/rust && cargo build && cargo test`: 151 Rust tests pass.
 - `cd core/blood && blood check && blood test --engine native`: 39/39 Blood
   tests pass.
 - `./tests/e2e_core.sh`: 12 PASS (real coordinator binary over Unix socket IPC,
   fake Gradle/SDK/JDK fixtures, fake policy workers).
 - `./tests/e2e_full.sh`: 23 PASS (real coordinator + real Blood policy worker +
   real Blood CLI; covers doctor, RN/Expo/Flutter/Kotlin APK/AAB builds, flavors,
-  failure and verification exit codes, cancellation, sessions/control, reports,
+  failure and verification exit codes, cancellation, sessions/control,
   concurrent admission under capacity pressure, and crash/restart recovery).
+- `./tests/e2e_real_toolchain.sh`: 7 PASS on macOS arm64 with real Android SDK
+  36/build-tools 36.0.0, JDK 17, Gradle 8.14, AGP 8.12.0, Kotlin 2.2.21; covers
+  real Kotlin Android APK/AAB, RN/Expo-style Android APK/AAB, real Gradle
+  compile failure (exit 4) and real unsigned artifact rejection (exit 5). See
+  [`tests/REAL_TOOLCHAIN_SMOKE.md`](tests/REAL_TOOLCHAIN_SMOKE.md).
 
-All execution tests use the fake toolchain in `fixtures/`. No real Android
-SDK/JDK/Gradle/Flutter toolchain has been exercised yet.
+Most execution tests use the fake toolchain in `fixtures/`. Real Gradle/AGP
+Android builds are exercised on macOS by `tests/e2e_real_toolchain.sh`; full
+React Native/Expo JS bundling and real Flutter builds remain unverified.
 
 ## Current limits
 
-- **Fixtures only:** no real Android SDK/Gradle/Flutter smoke; toolchain
-  resolution checks `platforms/*/android.jar` and JDK/verifier presence only.
-  AAB verification uses `jarsigner -verify -strict`; no bundletool validation.
+- **Real toolchain coverage is partial:** `tests/e2e_real_toolchain.sh` runs
+  real Kotlin Android and RN/Expo-style Android Gradle builds (APK/AAB) with
+  AGP 8.12.0, Gradle 8.14, Android SDK 36 and JDK 17. Full React Native/Expo JS
+  bundling/Metro/Hermes and a real Flutter build are not verified; no Flutter
+  SDK is installed in the smoke environment. AAB verification accepts
+  `jarsigner -verify -strict` warning exits only when output confirms
+  `jar verified` and rejects unsigned entries/digest errors; bundletool
+  validation is not implemented.
 - **Flutter adapter** builds release only (`flutter build apk|appbundle
   --release --no-pub`, optional `--flavor`); debug/profile variants and native
   Flutter-specific checks are not implemented. **Kotlin adapter** targets

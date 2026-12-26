@@ -22,5 +22,8 @@ variants, flavors or toolchains, never mutate projects, and use before/after art
 auto-detection requires an explicit `framework`.
 
 Runnable fixtures live in `fixtures/`: `rn-expo-app`, `rn-expo-flavored`, `flutter-app`,
-`kotlin-app`, fake `gradlew`/`fake-flutter`, fake SDK/JDK/verifiers and fake policy workers. The
-coordinator executes plans via `hope-process` (see `core/rust/crates/coordinator/src/engine.rs`).
+`kotlin-app`, fake `gradlew`/`fake-flutter`, fake SDK/JDK/verifiers and fake policy workers.
+`fixtures/real-toolchain/` holds real Android Gradle project sources (Kotlin and RN/Expo-style)
+used by `tests/e2e_real_toolchain.sh` with a real SDK/JDK/Gradle; see
+`tests/REAL_TOOLCHAIN_SMOKE.md`. The coordinator executes plans via `hope-process` (see
+`core/rust/crates/coordinator/src/engine.rs`).

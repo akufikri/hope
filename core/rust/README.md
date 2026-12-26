@@ -52,7 +52,7 @@ cargo test -p hope-governor            # reservation/pressure race tests
 cargo test -p hope-process             # supervision/cancellation tests
 cargo test -p hope-state               # journal + recovery tests
 cargo test -p hope-ipc                 # framing/socket/abuse tests
-cargo test -p hope-artifact             # verifier fixtures: accept/reject/missing/timeout
+cargo test -p hope-artifact             # verifier fixtures: accept/reject/missing/timeout/self-signed warnings
 cargo test -p hope-adapters             # detection/plan/discovery against fixture projects
 cargo test -p hope-cache                # CAS, concurrency, leases, eviction, recovery
 cargo test -p hope-coordinator --test core    # in-process handler tests
@@ -66,6 +66,7 @@ toolchain fixtures only; `e2e_full.sh` also needs the Blood CLI/policy worker):
 ```sh
 ./tests/e2e_core.sh   # Rust coordinator + socket IPC + fake policy workers
 ./tests/e2e_full.sh   # real Blood policy worker + Blood CLI + RN/Expo/Flutter/Kotlin fixtures
+./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (see tests/REAL_TOOLCHAIN_SMOKE.md)
 ```
 
 Tests run unprivileged on macOS and use `tempfile` directories; no root, no network and no real
@@ -427,18 +428,25 @@ path yet.
 - `fixtures/flutter-app` — Flutter fixture with `pubspec.yaml` + `android/`; builds run
   `fixtures/fake-toolchain/fake-flutter` (writes marker apk/aab). `fixtures/kotlin-app` — Kotlin
   Android fixture with root `gradlew`, `settings.gradle.kts` and `app/build.gradle.kts`.
+- `fixtures/real-toolchain/{kotlin-app,rn-expo-app}` — real Android Gradle project sources
+  (no wrapper committed; `tests/e2e_real_toolchain.sh` generates the Gradle 8.14 wrapper in a temp
+  copy).
 - `fixtures/fake-toolchain` — fake SDK (`platforms/android-34/android.jar`,
   `build-tools/34.0.0/apksigner`), fake JDK (`bin/java`, `bin/jarsigner`), fake `fake-flutter`.
 - `fixtures/policy-workers` — `valid_worker.py`, `stale_worker.py`, `crash_worker.py` (Python 3).
 
 ## Known limits / gaps
 
-- **No real Android SDK/Gradle/Flutter smoke** was run in this environment; all execution tests
-  use fake wrappers/fake-flutter and fake verifiers. Toolchain resolution checks
-  `platforms/*/android.jar` and JDK/verifier presence but no JDK-version/SDK-license checks; the
-  Flutter adapter is release-only and never runs `pub get`. AAB verification uses
-  `jarsigner -verify -strict` (unsigned-output markers rejected); bundletool validation is not
-  implemented.
+- **Real toolchain coverage is partial:** `tests/e2e_real_toolchain.sh` exercises real Android
+  SDK 36 + JDK 17 + Gradle 8.14 + AGP 8.12.0 builds for Kotlin Android and RN/Expo-style Android
+  projects (APK/AAB, Gradle failure, unsigned artifact). Full React Native/Expo JS bundling and a
+  real Flutter build (no Flutter SDK in the smoke environment) remain unverified. Other tests use
+  fake wrappers/fake-flutter/fake verifiers. Toolchain resolution checks `platforms/*/android.jar`
+  and JDK/verifier presence but no JDK-version/SDK-license checks; the Flutter adapter is
+  release-only and never runs `pub get`. AAB verification uses `jarsigner -verify -strict`:
+  self-signed debug/upload certificates produce warning exit 4 (`jar verified, with signer
+  errors`), which is accepted only when output confirms `jar verified` and contains no unsigned
+  entries/digest errors; bundletool validation is not implemented.
 - **Cache crate is not wired into Gradle execution** (standalone H16 basics); no daemon cache of
   build artifacts across runs; Gradle's own caches remain the MVP cache.
 - **No automatic cancellation at Critical pressure**: the governor closes admission and reports
