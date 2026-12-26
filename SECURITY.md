@@ -45,8 +45,8 @@ including:
 
 - `core/rust/crates/*`: IPC framing/socket server, peer euid checks, singleton
   lock, telemetry, process supervision/cancellation/PID-reuse guards, resource
-  governor, SQLite journal/recovery, RN/Expo adapter, artifact verification,
-  BLAKE3 cache, coordinator, and `hope-client`;
+  governor, SQLite journal/recovery, RN/Expo/Flutter/Kotlin adapters, artifact
+  verification, BLAKE3 cache, coordinator, and `hope-client`;
 - `core/blood/*`: planner, scheduler, framed policy worker (`hope_policy`), and
   the `hope` CLI (`hope_cli`);
 - protocol handling in `protocol/ipc-v1.md` and

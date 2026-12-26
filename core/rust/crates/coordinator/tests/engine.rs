@@ -35,6 +35,7 @@ fn overrides() -> ToolchainOverrides {
         jdk_home: Some(fake_toolchain().join("fake-jdk")),
         apksigner: None,
         jarsigner: None,
+        flutter: Some(fake_toolchain().join("fake-flutter")),
     }
 }
 
@@ -473,6 +474,7 @@ fn submit_validates_adapter_and_toolchain_before_queuing() {
         jdk_home: Some(PathBuf::from("/nonexistent/hope-jdk")),
         apksigner: None,
         jarsigner: None,
+        flutter: None,
     };
     let h2 = Harness::new(4 * 1024 * 1024 * 1024, Some(8), missing);
     let ws = h2.workspace("proj");

@@ -48,6 +48,7 @@ OPTIONS:
     --jdk-home PATH                JDK home override (default: $JAVA_HOME or java on PATH)
     --apksigner PATH               apksigner executable override (default: $HOPE_APKSIGNER or SDK build-tools)
     --jarsigner PATH               jarsigner executable override (default: $HOPE_JARSIGNER or JDK bin)
+    --flutter PATH                 Flutter executable override (default: $HOPE_FLUTTER or flutter on PATH)
     --policy-worker PATH           Blood policy worker executable (argv, framed stdio JSON; default: Rust fallback)
     --policy-fallback-on-worker-failure
                                    Explicitly allow Rust fallback after policy worker retries are exhausted
@@ -86,6 +87,7 @@ pub struct CliConfig {
     pub jdk_home: Option<PathBuf>,
     pub apksigner: Option<PathBuf>,
     pub jarsigner: Option<PathBuf>,
+    pub flutter: Option<PathBuf>,
     pub policy_worker: Option<PathBuf>,
     pub policy_fallback_on_worker_failure: bool,
     pub policy_timeout: Duration,
@@ -141,6 +143,7 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
     let mut jdk_home: Option<PathBuf> = None;
     let mut apksigner: Option<PathBuf> = None;
     let mut jarsigner: Option<PathBuf> = None;
+    let mut flutter: Option<PathBuf> = None;
     let mut policy_worker: Option<PathBuf> = None;
     let mut policy_fallback_on_worker_failure = false;
     let mut policy_timeout_ms = DEFAULT_POLICY_TIMEOUT_MS;
@@ -189,6 +192,7 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
             "--jdk-home" => jdk_home = Some(PathBuf::from(next(arg)?)),
             "--apksigner" => apksigner = Some(PathBuf::from(next(arg)?)),
             "--jarsigner" => jarsigner = Some(PathBuf::from(next(arg)?)),
+            "--flutter" => flutter = Some(PathBuf::from(next(arg)?)),
             "--policy-worker" => policy_worker = Some(PathBuf::from(next(arg)?)),
             "--policy-fallback-on-worker-failure" => policy_fallback_on_worker_failure = true,
             "--policy-timeout-ms" => policy_timeout_ms = parse_u64(&next(arg)?, arg)?,
@@ -244,6 +248,7 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
         jdk_home: jdk_home.map(|p| std::path::absolute(&p).unwrap_or(p)),
         apksigner: apksigner.map(|p| std::path::absolute(&p).unwrap_or(p)),
         jarsigner: jarsigner.map(|p| std::path::absolute(&p).unwrap_or(p)),
+        flutter: flutter.map(|p| std::path::absolute(&p).unwrap_or(p)),
         policy_worker: policy_worker.map(|p| std::path::absolute(&p).unwrap_or(p)),
         policy_fallback_on_worker_failure,
         policy_timeout: Duration::from_millis(policy_timeout_ms.max(1)),
@@ -278,6 +283,7 @@ pub struct ResolvedConfig {
     pub jdk_home: Option<PathBuf>,
     pub apksigner: Option<PathBuf>,
     pub jarsigner: Option<PathBuf>,
+    pub flutter: Option<PathBuf>,
     pub policy_worker: Option<PathBuf>,
     pub policy_fallback_on_worker_failure: bool,
     pub policy_timeout: Duration,
@@ -331,6 +337,7 @@ impl CliConfig {
             jdk_home: self.jdk_home,
             apksigner: self.apksigner,
             jarsigner: self.jarsigner,
+            flutter: self.flutter,
             policy_worker: self.policy_worker,
             policy_fallback_on_worker_failure: self.policy_fallback_on_worker_failure,
             policy_timeout: self.policy_timeout,
@@ -390,6 +397,7 @@ impl ResolvedConfig {
             jdk_home: self.jdk_home.clone(),
             apksigner: self.apksigner.clone(),
             jarsigner: self.jarsigner.clone(),
+            flutter: self.flutter.clone(),
         }
     }
 }

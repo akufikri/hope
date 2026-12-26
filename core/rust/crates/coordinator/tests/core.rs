@@ -72,6 +72,7 @@ fn make_core_with(memory_cap: Option<u64>, safety_reserve: u64, cpu: Option<u32>
                 jdk_home: Some(fake_toolchain.join("fake-jdk")),
                 apksigner: None,
                 jarsigner: None,
+                flutter: None,
             },
             verification_timeout: Duration::from_secs(10),
             ..CoreOptions::default()

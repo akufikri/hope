@@ -1,0 +1,64 @@
+#!/bin/sh
+# Fake `flutter` CLI for Hope's local fixtures. Never touches a real Flutter
+# SDK: prints Flutter-like lines and writes a marker artifact that the fake
+# apksigner/jarsigner accept or reject. Invoked as:
+#   fake-flutter build apk|appbundle --release [--no-pub] [--flavor F]
+set -eu
+
+if [ "${1:-}" != "build" ]; then
+  echo "fake-flutter: expected 'build', got '${1:-}'" >&2
+  exit 2
+fi
+SUB="${2:-}"
+shift 2
+FLAVOR=""
+for arg in "$@"; do
+  case "$arg" in
+    --release) ;;
+    --no-pub) ;;
+    --flavor) ;;
+    free|paid) FLAVOR="$arg" ;;
+    *) echo "fake-flutter: unknown option $arg" >&2; exit 2 ;;
+  esac
+done
+PROJECT_DIR="$(pwd)"
+
+echo "fixture flutter build $SUB --release${FLAVOR:+ --flavor $FLAVOR}"
+
+if [ -f "$PROJECT_DIR/.fixture-spam" ]; then
+  i=0
+  while [ "$i" -lt 1000 ]; do echo "spam line $i"; i=$((i + 1)); done
+fi
+if [ -f "$PROJECT_DIR/.fixture-secret" ]; then
+  echo "leak-check HOPE_TEST_API_TOKEN=${HOPE_TEST_API_TOKEN:-unset}"
+fi
+if [ -f "$PROJECT_DIR/.fixture-fail" ]; then
+  echo "FAILURE: Flutter build failed." >&2
+  exit 1
+fi
+if [ -f "$PROJECT_DIR/.fixture-slow" ]; then
+  echo "sleeping fixture flutter build"
+  sleep 30
+fi
+if [ -f "$PROJECT_DIR/.fixture-no-artifact" ]; then
+  echo "fixture: completing without producing an artifact"
+  exit 0
+fi
+
+case "$SUB" in
+  apk)
+    OUT="$PROJECT_DIR/build/app/outputs/flutter-apk"
+    if [ -n "$FLAVOR" ]; then NAME="app-$FLAVOR-release.apk"; else NAME="app-release.apk"; fi
+    MARKER="PK-VALID-APK" ;;
+  appbundle)
+    OUT="$PROJECT_DIR/build/app/outputs/bundle/release"
+    if [ -n "$FLAVOR" ]; then NAME="app-$FLAVOR-release.aab"; else NAME="app-release.aab"; fi
+    MARKER="AAB-VERIFIED" ;;
+  *) echo "fake-flutter: unsupported subcommand $SUB" >&2; exit 2 ;;
+esac
+if [ -f "$PROJECT_DIR/.fixture-unsigned" ]; then MARKER="UNSIGNED"; fi
+if [ -f "$PROJECT_DIR/.fixture-corrupt" ]; then MARKER="INVALID-CORRUPT"; fi
+mkdir -p "$OUT"
+printf '%s fixture flutter artifact sub=%s flavor=%s\n' "$MARKER" "$SUB" "${FLAVOR:-none}" > "$OUT/$NAME"
+echo "fixture flutter artifact: $OUT/$NAME"
+echo "BUILD SUCCESSFUL"

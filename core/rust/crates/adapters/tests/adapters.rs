@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hope_adapters::{
-    detect_rn_expo, discover_artifacts, plan_build, resolve_toolchain, snapshot_outputs,
-    AdapterError, PlanRequest, ToolchainOverrides,
+    detect_flutter, detect_kotlin, detect_project, detect_rn_expo, discover_artifacts, plan_build,
+    resolve_toolchain, snapshot_outputs, AdapterError, PlanRequest, ResolvedToolchain,
+    ToolchainOverrides,
 };
 
 fn repo_root() -> PathBuf {
@@ -44,6 +45,7 @@ fn fixture_overrides() -> ToolchainOverrides {
         jdk_home: Some(fixture("fake-toolchain/fake-jdk")),
         apksigner: None,
         jarsigner: None,
+        flutter: Some(fixture("fake-toolchain/fake-flutter")),
     }
 }
 
@@ -574,4 +576,510 @@ fn discovery_ignores_stale_outputs_and_returns_sorted_split_apks() {
             plan.output_dir.join("app-armeabi-v7a-release.apk"),
         ]
     );
+}
+
+
+// ---- P1 adapters: Flutter and Kotlin ----
+
+#[test]
+fn detect_project_dispatches_rn_flutter_and_kotlin_read_only() {
+    for (name, adapter, framework) in [
+        ("rn-expo-app", "rn-expo", "expo"),
+        ("flutter-app", "flutter", "flutter"),
+        ("kotlin-app", "kotlin", "kotlin"),
+    ] {
+        let workspace = fixture(name);
+        let before = tree_snapshot(&workspace);
+        let project = detect_project(&workspace, None).unwrap();
+        assert_eq!(project.adapter, adapter, "{name}");
+        assert_eq!(project.framework, framework, "{name}");
+        let after = tree_snapshot(&workspace);
+        assert_eq!(before, after, "detect_project must not mutate {name}");
+    }
+
+    let flutter = detect_project(&fixture("flutter-app"), None).unwrap();
+    assert_eq!(flutter.package_name.as_deref(), Some("hope_flutter_app"));
+    assert_eq!(flutter.application_id.as_deref(), Some("com.hope.flutter"));
+    assert_eq!(flutter.gradlew, flutter.android_dir.join("gradlew"));
+
+    let kotlin = detect_project(&fixture("kotlin-app"), None).unwrap();
+    assert_eq!(kotlin.package_name.as_deref(), Some("hope-kotlin-app"));
+    assert_eq!(kotlin.application_id.as_deref(), Some("com.hope.kotlin"));
+    assert_eq!(kotlin.android_dir, fixture("kotlin-app").canonicalize().unwrap());
+    assert_eq!(kotlin.gradlew, kotlin.android_dir.join("gradlew"));
+
+    // Explicit framework selection disambiguates mixed markers.
+    let mixed = tempfile::tempdir().unwrap();
+    copy_dir(&fixture("flutter-app"), mixed.path());
+    fs::write(
+        mixed.path().join("package.json"),
+        r#"{"name":"mixed","dependencies":{"react-native":"0.73.0"}}"#,
+    )
+    .unwrap();
+    let err = detect_project(mixed.path(), None).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("ambiguous"), "{err}");
+    assert!(err.to_string().contains("explicit"), "{err}");
+    assert_eq!(
+        detect_project(mixed.path(), Some("flutter")).unwrap().adapter,
+        "flutter"
+    );
+    assert_eq!(
+        detect_project(mixed.path(), Some("react-native")).unwrap().adapter,
+        "rn-expo"
+    );
+
+    // Explicit selection of the wrong framework fails clearly.
+    let err = detect_project(&fixture("flutter-app"), Some("kotlin")).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    let err = detect_project(&fixture("rn-expo-app"), Some("flutter")).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    let err = detect_project(&fixture("kotlin-app"), Some("expo")).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    let err = detect_project(&fixture("rn-expo-app"), Some("bogus")).unwrap_err();
+    assert!(err.to_string().contains("unsupported framework"), "{err}");
+
+    // Unsupported project (empty dir) explains supported layouts.
+    let empty = tempfile::tempdir().unwrap();
+    let err = detect_project(empty.path(), None).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("Flutter"), "{err}");
+    assert!(err.to_string().contains("Kotlin"), "{err}");
+}
+
+#[test]
+fn rejects_invalid_flutter_and_kotlin_projects() {
+    // pubspec without flutter dependency.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("pubspec.yaml"), "name: plain_dart\n").unwrap();
+    let err = detect_flutter(tmp.path()).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("flutter SDK dependency"), "{err}");
+
+    // Flutter without generated android/ project.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("pubspec.yaml"),
+        "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+    )
+    .unwrap();
+    let err = detect_flutter(tmp.path()).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("android/"), "{err}");
+
+    // Kotlin Gradle project missing the Kotlin Android plugin/sources.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(root.join("gradlew"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("settings.gradle.kts"), "rootProject.name = \"java-app\"\n").unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::write(
+        root.join("app/build.gradle"),
+        "plugins { id(\"com.android.application\") }\nandroid {\n defaultConfig { applicationId \"com.hope.java\" }\n}\n",
+    )
+    .unwrap();
+    let err = detect_kotlin(root).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("Kotlin Android"), "{err}");
+
+    // Missing root gradlew.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("settings.gradle"), "").unwrap();
+    fs::create_dir_all(tmp.path().join("app")).unwrap();
+    fs::write(tmp.path().join("app/build.gradle"), "").unwrap();
+    let err = detect_kotlin(tmp.path()).unwrap_err();
+    assert_eq!(err.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(err.to_string().contains("gradlew"), "{err}");
+}
+
+#[test]
+fn plans_and_executes_flutter_fixture_read_only_then_builds() {
+    let workspace = fixture("flutter-app");
+    let project = detect_flutter(&workspace).unwrap();
+    let toolchain = resolve_toolchain(&workspace, &fixture_overrides()).unwrap();
+    assert_eq!(
+        toolchain.flutter,
+        Some(fixture("fake-toolchain/fake-flutter"))
+    );
+
+    let before = tree_snapshot(&workspace);
+    let apk = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(apk.adapter, "flutter");
+    assert_eq!(apk.framework, "flutter");
+    assert_eq!(apk.program, fixture("fake-toolchain/fake-flutter"));
+    assert_eq!(
+        apk.args,
+        vec!["build", "apk", "--release", "--no-pub"]
+    );
+    assert_eq!(apk.cwd, workspace.canonicalize().unwrap());
+    assert_eq!(apk.task, "flutter build apk --release --no-pub");
+    assert_eq!(apk.variant, "release");
+    assert_eq!(apk.flavor, None);
+    assert_eq!(apk.artifact, "apk");
+    assert_eq!(apk.expected_extension, "apk");
+    assert_eq!(
+        apk.output_dir,
+        workspace.canonicalize().unwrap().join("build/app/outputs/flutter-apk")
+    );
+    assert_eq!(apk.fingerprint, "flutter:1:flutter:com.hope.flutter:release:-:apk");
+    let env = apk.environment();
+    assert!(env.iter().any(|(k, _)| k == "ANDROID_HOME"));
+    assert!(env.iter().any(|(k, _)| k == "JAVA_HOME"));
+    assert_eq!(before, tree_snapshot(&workspace), "Flutter planning must be read-only");
+
+    let aab = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: Some("release".into()),
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(aab.args, vec!["build", "appbundle", "--release", "--no-pub"]);
+    assert_eq!(
+        aab.output_dir,
+        workspace.canonicalize().unwrap().join("build/app/outputs/bundle")
+    );
+    assert_eq!(aab.fingerprint, "flutter:1:flutter:com.hope.flutter:release:-:aab");
+
+    let bad_variant = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: Some("debug".into()),
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert_eq!(bad_variant.code(), "HOPE_UNSUPPORTED_PROJECT");
+    assert!(bad_variant.to_string().contains("unsupported variant"), "{bad_variant}");
+
+    let bad_flavor = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("free".into()),
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert!(bad_flavor.to_string().contains("no product flavors"), "{bad_flavor}");
+
+    // Execute against a temporary copy; fake-flutter writes discoverable artifacts.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("app");
+    copy_dir(&workspace, &ws);
+    let project = detect_flutter(&ws).unwrap();
+    let toolchain = resolve_toolchain(&ws, &fixture_overrides()).unwrap();
+    let apk = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert!(snapshot_outputs(&apk).is_empty());
+    let status = Command::new(&apk.program).args(&apk.args).current_dir(&apk.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&apk, &[]);
+    assert_eq!(
+        found,
+        vec![ws.canonicalize().unwrap().join("build/app/outputs/flutter-apk/app-release.apk")]
+    );
+    assert!(fs::read_to_string(&found[0]).unwrap().starts_with("PK-VALID-APK"));
+
+    let aab = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    let status = Command::new(&aab.program).args(&aab.args).current_dir(&aab.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&aab, &[]);
+    assert_eq!(
+        found,
+        vec![ws.canonicalize().unwrap().join("build/app/outputs/bundle/release/app-release.aab")]
+    );
+    assert!(fs::read_to_string(&found[0]).unwrap().starts_with("AAB-VERIFIED"));
+}
+
+#[test]
+fn flutter_flavor_planning_and_toolchain_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("flavor-app");
+    copy_dir(&fixture("flutter-app"), &ws);
+    let gradle = ws.join("android/app/build.gradle");
+    let original = fs::read_to_string(&gradle).unwrap();
+    let flavored = original.replace(
+        "    buildTypes {",
+        "    productFlavors {\n        free {\n        }\n        paid {\n        }\n    }\n    buildTypes {",
+    );
+    fs::write(&gradle, flavored).unwrap();
+
+    let project = detect_flutter(&ws).unwrap();
+    assert_eq!(project.flavors, vec!["free".to_string(), "paid".to_string()]);
+    let toolchain = resolve_toolchain(&ws, &fixture_overrides()).unwrap();
+    let missing = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("product flavors"), "{missing}");
+
+    let free = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("free".into()),
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(free.flavor.as_deref(), Some("free"));
+    assert_eq!(
+        free.args,
+        vec!["build", "apk", "--release", "--no-pub", "--flavor", "free"]
+    );
+    assert!(free.task.contains("--flavor free"), "{}", free.task);
+    let status = Command::new(&free.program).args(&free.args).current_dir(&free.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&free, &[]);
+    assert_eq!(
+        found,
+        vec![ws.canonicalize().unwrap().join("build/app/outputs/flutter-apk/app-free-release.apk")]
+    );
+
+    let paid_aab = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: None,
+            flavor: Some("paid".into()),
+        },
+        &toolchain,
+    )
+    .unwrap();
+    let status = Command::new(&paid_aab.program).args(&paid_aab.args).current_dir(&paid_aab.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&paid_aab, &[]);
+    assert_eq!(
+        found,
+        vec![ws.canonicalize().unwrap().join("build/app/outputs/bundle/release/app-paid-release.aab")]
+    );
+
+    let unknown = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("enterprise".into()),
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert!(unknown.to_string().contains("unsupported flavor"), "{unknown}");
+
+    // Explicit missing --flutter override and missing resolved flutter binary.
+    let err = resolve_toolchain(
+        &ws,
+        &ToolchainOverrides {
+            flutter: Some(tmp.path().join("missing-flutter")),
+            ..fixture_overrides()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "HOPE_TOOLCHAIN_MISSING");
+    assert!(err.to_string().contains("--flutter"), "{err}");
+
+    let mut no_flutter: ResolvedToolchain = toolchain.clone();
+    no_flutter.flutter = None;
+    let err = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("free".into()),
+        },
+        &no_flutter,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "HOPE_TOOLCHAIN_MISSING");
+    assert!(err.to_string().contains("Flutter SDK executable not found"), "{err}");
+}
+
+#[test]
+fn plans_and_executes_kotlin_fixture_and_flavors() {
+    let workspace = fixture("kotlin-app");
+    let project = detect_kotlin(&workspace).unwrap();
+    let toolchain = resolve_toolchain(&workspace, &fixture_overrides()).unwrap();
+    assert_eq!(toolchain.gradlew, workspace.canonicalize().unwrap().join("gradlew"));
+
+    let apk = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(apk.adapter, "kotlin");
+    assert_eq!(apk.framework, "kotlin");
+    assert_eq!(apk.program, workspace.canonicalize().unwrap().join("gradlew"));
+    assert_eq!(apk.args, vec!["assembleRelease", "--console=plain", "--no-daemon"]);
+    assert_eq!(apk.cwd, workspace.canonicalize().unwrap());
+    assert_eq!(apk.task, "assembleRelease");
+    assert_eq!(apk.variant, "release");
+    assert_eq!(
+        apk.output_dir,
+        workspace.canonicalize().unwrap().join("app/build/outputs/apk/release")
+    );
+    assert_eq!(apk.fingerprint, "kotlin:1:kotlin:com.hope.kotlin:release:-:apk");
+
+    let debug_aab = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: Some("Debug".into()),
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(debug_aab.task, "bundleDebug");
+    assert_eq!(
+        debug_aab.output_dir,
+        workspace.canonicalize().unwrap().join("app/build/outputs/bundle/debug")
+    );
+
+    // Temporary copy: execute fake Gradle wrapper and discover artifacts.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("kotlin-app");
+    copy_dir(&workspace, &ws);
+    let project = detect_kotlin(&ws).unwrap();
+    let toolchain = resolve_toolchain(&ws, &fixture_overrides()).unwrap();
+    let apk = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert!(snapshot_outputs(&apk).is_empty());
+    let status = Command::new(&apk.program).args(&apk.args).current_dir(&apk.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&apk, &[]);
+    assert_eq!(found, vec![ws.canonicalize().unwrap().join("app/build/outputs/apk/release/app-release.apk")]);
+    assert!(fs::read_to_string(&found[0]).unwrap().starts_with("PK-VALID-APK"));
+
+    let aab = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap();
+    let status = Command::new(&aab.program).args(&aab.args).current_dir(&aab.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&aab, &[]);
+    assert_eq!(found, vec![ws.canonicalize().unwrap().join("app/build/outputs/bundle/release/app-release.aab")]);
+    assert!(fs::read_to_string(&found[0]).unwrap().starts_with("AAB-VERIFIED"));
+
+    // Add product flavors to a temp copy and verify flavor task/path rules.
+    let gradle_path = ws.join("app/build.gradle.kts");
+    let original = fs::read_to_string(&gradle_path).unwrap();
+    let flavored = original.replace(
+        "    buildTypes {",
+        "    productFlavors {\n        create(\"free\") {\n        }\n        create(\"paid\") {\n        }\n    }\n    buildTypes {",
+    );
+    fs::write(&gradle_path, flavored).unwrap();
+    let project = detect_kotlin(&ws).unwrap();
+    assert_eq!(project.flavors, vec!["free".to_string(), "paid".to_string()]);
+    let missing = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: None,
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("product flavors"), "{missing}");
+    let free = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("free".into()),
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(free.task, "assembleFreeRelease");
+    assert_eq!(
+        free.output_dir,
+        ws.canonicalize().unwrap().join("app/build/outputs/apk/free/release")
+    );
+    let status = Command::new(&free.program).args(&free.args).current_dir(&free.cwd).status().unwrap();
+    assert!(status.success());
+    let found = discover_artifacts(&free, &[]);
+    assert_eq!(found, vec![ws.canonicalize().unwrap().join("app/build/outputs/apk/free/release/app-free-release.apk")]);
+    let paid = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "aab".into(),
+            variant: Some("release".into()),
+            flavor: Some("paid".into()),
+        },
+        &toolchain,
+    )
+    .unwrap();
+    assert_eq!(paid.task, "bundlePaidRelease");
+    let unknown = plan_build(
+        &project,
+        &PlanRequest {
+            artifact: "apk".into(),
+            variant: None,
+            flavor: Some("enterprise".into()),
+        },
+        &toolchain,
+    )
+    .unwrap_err();
+    assert!(unknown.to_string().contains("unsupported flavor"), "{unknown}");
 }

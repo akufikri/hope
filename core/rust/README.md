@@ -16,8 +16,8 @@ layer described in `docs/CORE.md`, `docs/SPEC.md`, `docs/TRD.md`,
 - **H08–H12** orchestration engine: policy worker protocol + bounded fallback, queued admission,
   build execution through the process supervisor, bounded/redacted logs, artifact discovery and
   verification, profile sampling, recovery-aware cancellation
-- **RN/Expo adapter** (read-only detection and Gradle plan mapping), **artifact verification**
-  (apksigner/jarsigner) and **BLAKE3 content-addressed cache** primitives
+- **H15 adapters**: RN/Expo, Flutter and Kotlin Android read-only detection and plan mapping,
+  **artifact verification** (apksigner/jarsigner) and **BLAKE3 content-addressed cache** primitives
 
 ## Crates
 
@@ -28,7 +28,7 @@ layer described in `docs/CORE.md`, `docs/SPEC.md`, `docs/TRD.md`,
 | `hope-process` | `crates/process` | `OwnedProcess` spawn (argv only, own process group), process identity (pid + start time), descendants (pgid ∪ parent chain), graceful-then-SIGKILL cancellation, `terminate_owned` for recovery |
 | `hope-governor` | `crates/governor` | Capacity computation, atomic `try_reserve(job, snapshot_generation)`, single-use release, pressure state machine (Normal/Elevated/High/Critical) with hysteresis + dwell |
 | `hope-state` | `crates/state` | SQLite journal (`sessions`, `events`, `reservations`, `processes`, `profiles`, `cache_entries`, `leases`), migrations via `user_version`, session state machine, recovery reconciliation, private-filesystem helpers |
-| `hope-adapters` | `crates/adapters` | Read-only RN/Expo project detection, toolchain resolution (SDK/JDK/wrappers/verifiers), Gradle plan mapping, before/after artifact discovery |
+| `hope-adapters` | `crates/adapters` | Read-only RN/Expo, Flutter and Kotlin project detection, toolchain resolution (SDK/JDK/wrappers/verifiers/Flutter), build plan mapping, before/after artifact discovery |
 | `hope-artifact` | `crates/artifact` | APK verification via `apksigner verify --verbose` and AAB verification via `jarsigner -verify -strict` (unsigned markers rejected), tool resolution, bounded timeout |
 | `hope-cache` | `crates/cache` | BLAKE3 key derivation/content digests over canonical JSON, private CAS (staging + atomic rename + verify), singleflight inserts, leases, pressure-gated LRU eviction, orphan staging recovery |
 | `hope-coordinator` | `crates/coordinator` | Library (`Core` handler, admission boundary, config, singleton lock, signals, `Engine` execution pipeline, policy worker client, log/redaction store) + `hope-coordinator` binary + `hope-client` helper |
@@ -60,17 +60,19 @@ cargo test -p hope-coordinator --test engine  # execution pipeline, policy worke
 cargo test -p hope-coordinator --test daemon  # real binary: IPC, policy CLI flags, SIGTERM/crash recovery, logs
 ```
 
-End-to-end harness (builds the binaries, drives a real coordinator over the socket, requires only
-Python 3 for the fake policy workers):
+End-to-end harnesses (build the binaries, drive a real coordinator over the socket, fake
+toolchain fixtures only; `e2e_full.sh` also needs the Blood CLI/policy worker):
 
 ```sh
-./tests/e2e_core.sh
+./tests/e2e_core.sh   # Rust coordinator + socket IPC + fake policy workers
+./tests/e2e_full.sh   # real Blood policy worker + Blood CLI + RN/Expo/Flutter/Kotlin fixtures
 ```
 
 Tests run unprivileged on macOS and use `tempfile` directories; no root, no network and no real
-Android SDK/JDK/Gradle needed. Test fixtures live in `fixtures/` (fake `android/gradlew`, fake
-`apksigner`/`jarsigner`/SDK/JDK, `valid_worker.py`, `stale_worker.py`, `crash_worker.py`). Tests
-copy fixtures into temporary directories so fixtures are never mutated.
+Android SDK/JDK/Gradle/Flutter needed. Test fixtures live in `fixtures/` (fake `android/gradlew`,
+fake root Kotlin `gradlew`, `fake-flutter`, fake `apksigner`/`jarsigner`/SDK/JDK,
+`valid_worker.py`, `stale_worker.py`, `crash_worker.py`). Tests copy fixtures into temporary
+directories so fixtures are never mutated.
 
 ## Running the coordinator
 
@@ -102,9 +104,10 @@ Flags (`--help` prints the full list): `--home`, `--socket`, `--idle-grace-ms`,
 `--cancel-grace-ms`, `--cancel-kill-wait-ms`, `--telemetry-interval-ms` (0 disables),
 `--memory-cap-mb`, `--safety-reserve-mb`, `--cpu-cap-units`, `--disk-reserve-mb`,
 `--partial-frame-timeout-ms`, `--write-timeout-ms`, `--events-bus-capacity`,
-`--android-sdk`, `--jdk-home`, `--apksigner`, `--jarsigner` (toolchain overrides; env
-`ANDROID_HOME`/`ANDROID_SDK_ROOT`/`JAVA_HOME` and `local.properties` are still honored, explicit
-flags win), `--policy-worker` (executable speaking `protocol/policy-worker-v1.md`),
+`--android-sdk`, `--jdk-home`, `--apksigner`, `--jarsigner`, `--flutter` (toolchain overrides;
+env `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`JAVA_HOME`/`HOPE_FLUTTER` and `local.properties` are still
+honored, explicit flags win), `--policy-worker` (executable speaking
+`protocol/policy-worker-v1.md`),
 `--policy-fallback-on-worker-failure`, `--policy-timeout-ms` (default 2000),
 `--policy-max-retries` (default 3), `--verification-timeout-ms` (default 30000),
 `--log-max-lines` (default 400), `--log-max-bytes` (default 65536).
@@ -356,11 +359,21 @@ pipeline once a policy worker or fallback admits queued sessions:
    processes, marks non-terminal sessions `FAILED` with `session.interrupted`
    (`reason: coordinator_restart`) and records `process.reconciliation`.
 
-Read-only RN/Expo adapter: `package.json` expo/react-native detection, `android/` + executable
-`android/gradlew` presence (symlink/non-executable rejected), `applicationId`, build types
-(default `release`/`debug` plus declared), `productFlavors`, `abiFilters`, and `PlanRequest →
-assemble/bundle + <Flavor><Variant>` output directories. Never runs prebuild, installs, downloads
-or mutates project source. Logs are sanitized: control chars stripped, environment values of
+Read-only adapters (`core/rust/crates/adapters/src/lib.rs`):
+
+- `rn-expo`: `package.json` expo/react-native detection, `android/` + executable `android/gradlew`
+  (symlink/non-executable rejected), `applicationId`, build types (default `release`/`debug` plus
+  declared), `productFlavors`, `abiFilters`, `PlanRequest → assemble/bundle + <Flavor><Variant>`
+  output directories.
+- `flutter`: `pubspec.yaml` flutter marker + generated `android/` + `android/gradlew`; plans
+  `flutter build apk|appbundle --release --no-pub [--flavor F]` via resolved Flutter executable
+  (`--flutter`, `$HOPE_FLUTTER`, PATH). Release-only. Never runs `pub get` or prebuild.
+- `kotlin`: single-app root Gradle project (`gradlew` + `settings.gradle(.kts)` +
+  `app/build.gradle(.kts)`) with Android application and Kotlin plugin/sources; plans Gradle
+  wrapper tasks exactly like RN/Expo, including product flavors/ABIs/applicationId.
+- Auto-detection (`detect_project`) rejects ambiguous projects without explicit `framework`;
+  all adapters never install/download toolchains or mutate project source.
+ Logs are sanitized: control chars stripped, environment values of
 secret-like names (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*API_KEY*`, … with length ≥ 6) and
 configured extras replaced with `[REDACTED]`, lines bounded to 512 bytes, per-session buffer
 bounded by `--log-max-lines` / `--log-max-bytes` (oldest lines dropped, `truncated: true`).
@@ -411,15 +424,19 @@ path yet.
   `android/gradlew` writes marker artifacts consumed by the fake verifiers. Marker files in the
   project root select failure paths: `.fixture-fail`, `.fixture-no-artifact`, `.fixture-unsigned`,
   `.fixture-corrupt`, `.fixture-slow`, `.fixture-spam`, `.fixture-secret`.
+- `fixtures/flutter-app` — Flutter fixture with `pubspec.yaml` + `android/`; builds run
+  `fixtures/fake-toolchain/fake-flutter` (writes marker apk/aab). `fixtures/kotlin-app` — Kotlin
+  Android fixture with root `gradlew`, `settings.gradle.kts` and `app/build.gradle.kts`.
 - `fixtures/fake-toolchain` — fake SDK (`platforms/android-34/android.jar`,
-  `build-tools/34.0.0/apksigner`), fake JDK (`bin/java`, `bin/jarsigner`).
+  `build-tools/34.0.0/apksigner`), fake JDK (`bin/java`, `bin/jarsigner`), fake `fake-flutter`.
 - `fixtures/policy-workers` — `valid_worker.py`, `stale_worker.py`, `crash_worker.py` (Python 3).
 
 ## Known limits / gaps
 
-- **No real Android SDK/Gradle smoke** was run in this environment; all execution tests use the
-  fake Gradle wrapper and fake verifiers. Toolchain resolution checks `platforms/*/android.jar`
-  and JDK/verifier presence but no JDK-version/SDK-license checks. AAB verification uses
+- **No real Android SDK/Gradle/Flutter smoke** was run in this environment; all execution tests
+  use fake wrappers/fake-flutter and fake verifiers. Toolchain resolution checks
+  `platforms/*/android.jar` and JDK/verifier presence but no JDK-version/SDK-license checks; the
+  Flutter adapter is release-only and never runs `pub get`. AAB verification uses
   `jarsigner -verify -strict` (unsigned-output markers rejected); bundletool validation is not
   implemented.
 - **Cache crate is not wired into Gradle execution** (standalone H16 basics); no daemon cache of
