@@ -1385,6 +1385,9 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
     let identity = process.identity().clone();
     let pid = identity.pid;
     let pgid = process.pgid();
+    // Capture an initial RSS sample before bookkeeping: very fast fake
+    // toolchains can exit before the wait loop's first probe on Linux.
+    let initial_rss = process_rss_bytes(pid).unwrap_or(0);
     {
         let _guard = core.lock_ops();
         let now = now_ms();
@@ -1418,7 +1421,7 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
 
     // Wait loop: poll process, sample tree RSS, watch cancellation.
     let mut exit_info: Option<ExitInfo> = None;
-    let mut peak_rss: u64 = 0;
+    let mut peak_rss: u64 = initial_rss;
     let mut last_rss_sample: Option<Instant> = None;
     let mut poll_count: u64 = 0;
     let mut cancel_mode = false;
