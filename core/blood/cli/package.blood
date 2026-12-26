@@ -1,0 +1,6 @@
+Package {
+    name: "hope_cli"
+    version: "0.1.0"
+    entry: "hope_cli.main"
+    ffi: Ffi {}
+}

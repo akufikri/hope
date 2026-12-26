@@ -1,0 +1,239 @@
+/// Pure unit tests for `hope_cli` argument parsing and response/output helpers.
+namespace hope_cli
+
+priv fn args(move list: Vec<str>) -> Vec<str> {
+    list
+}
+
+priv fn ws(raw: Option<str>, cwd: str) -> str {
+    try { resolve_workspace(raw, cwd)? } catch {
+        CliError.Usage { .. } => "ERR".clone(),
+        CliError.Environment { .. } => "ERR".clone(),
+        CliError.Coordinator { .. } => "ERR".clone(),
+    }
+}
+
+priv fn parse_err(list: Vec<str>) -> str {
+    try {
+        let _ = parse_args(list)?
+        "ok".clone()
+    } catch {
+        CliError.Usage { message } => message,
+        CliError.Environment { message } => message,
+        CliError.Coordinator { message } => message,
+    }
+}
+
+test "build defaults and flags parse" {
+    let p = parse_args(args(["build"]))?
+    match p.command {
+        .Build { args } => {
+            assert args.artifact == "apk"
+            assert args.variant is .None
+            assert args.flavor is .None
+            assert args.mode == "balanced"
+            assert args.priority == "normal"
+            assert args.workspace is .None
+        },
+        _ => assert false,
+    }
+    let p2 = parse_args(args(["build", "--aab", "--variant", "release", "--flavor", "free", "--mode", "TURBO", "--priority", "critical", "--workspace", "/tmp/project"]))?
+    match p2.command {
+        .Build { args } => {
+            assert args.artifact == "aab"
+            match args.variant {
+                .Some(v) => assert v == "release",
+                .None => assert false,
+            }
+            match args.flavor {
+                .Some(v) => assert v == "free",
+                .None => assert false,
+            }
+            assert args.mode == "turbo"
+            assert args.priority == "critical"
+            assert args.workspace is .Some("/tmp/project")
+        },
+        _ => assert false,
+    }
+}
+
+test "global options work before and after command" {
+    let p = parse_args(args(["--home", "/tmp/h1", "doctor"]))?
+    assert p.global.home is .Some("/tmp/h1")
+    assert p.command is .Doctor
+    let p2 = parse_args(args(["doctor", "--socket", "/tmp/s.sock"]))?
+    assert p2.global.socket is .Some("/tmp/s.sock")
+    assert p2.command is .Doctor
+    let p3 = parse_args(args(["--help"]))?
+    assert p3.command is .Help
+    let p4 = parse_args(args(["--version"]))?
+    assert p4.command is .Version
+}
+
+test "build rejects conflicting, missing and invalid options" {
+    assert parse_err(args(["build", "--apk", "--aab"])).contains("only one")
+    assert parse_err(args(["build", "--apk", "--apk"])) == "ok"
+    assert parse_err(args(["build", "--variant"])).contains("missing value")
+    assert parse_err(args(["build", "--flavor"])).contains("missing value")
+    assert parse_err(args(["build", "--mode", "fast"])).contains("--mode")
+    assert parse_err(args(["build", "--priority", "urgent"])).contains("--priority")
+    assert parse_err(args(["build", "--workspace"])).contains("missing value")
+    assert parse_err(args(["build", "--bogus"])).contains("unknown build option")
+    assert parse_err(args(["build", "extra"])).contains("unexpected argument")
+}
+
+test "signing secret looking flags are rejected" {
+    assert is_secret_flag("--store-password")
+    assert is_secret_flag("--password=hunter2")
+    assert is_secret_flag("--token")
+    assert is_secret_flag("--signing-key")
+    assert is_secret_flag("--keystore")
+    assert !is_secret_flag("--workspace")
+    assert parse_err(args(["build", "--store-password", "x"])).contains("secrets are not accepted")
+    assert parse_err(args(["--token=abc", "doctor"])).contains("secrets are not accepted")
+}
+
+test "sessions report and governor commands parse" {
+    let p = parse_args(args(["sessions", "list"]))?
+    assert p.command is .SessionsList
+    match parse_args(args(["sessions", "pause", "s-1"]))?.command {
+        .SessionsPause { id } => assert id == "s-1",
+        _ => assert false,
+    }
+    match parse_args(args(["sessions", "resume", "s-2"]))?.command {
+        .SessionsResume { id } => assert id == "s-2",
+        _ => assert false,
+    }
+    match parse_args(args(["sessions", "cancel", "s-3"]))?.command {
+        .SessionsCancel { id } => assert id == "s-3",
+        _ => assert false,
+    }
+    assert parse_err(args(["sessions"])).contains("requires list")
+    assert parse_err(args(["sessions", "pause"])).contains("requires SESSION_ID")
+    match parse_args(args(["report", "s-9"]))?.command {
+        .Report { id, format } => {
+            assert id == "s-9"
+            assert format == "json"
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["report", "s-9", "--format", "text"]))?.command {
+        .Report { id, format } => {
+            assert id == "s-9"
+            assert format == "text"
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["report", "--format=text", "s-9"]))?.command {
+        .Report { id, format } => {
+            assert id == "s-9"
+            assert format == "text"
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["report", "s-9", "--format", "xml"])).contains("--format")
+    assert parse_err(args(["report"])).contains("requires SESSION_ID")
+    assert parse_args(args(["governor", "snapshot"]))?.command is .GovernorSnapshot
+    match parse_args(args(["governor", "set", "--max-memory", "4GiB"]))?.command {
+        .Unsupported { name, reason } => {
+            assert name == "governor set"
+            assert reason.contains("not an IPC protocol v1 method")
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["top"]))?.command {
+        .Unsupported { name, reason } => {
+            assert name == "top"
+            assert reason.contains("not implemented")
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["benchmark"]))?.command {
+        .Unsupported { name, reason } => {
+            assert name == "benchmark"
+            assert reason.contains("not implemented")
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["bogus"])).contains("unknown command")
+    assert parse_err(args([])).contains("missing command")
+}
+
+test "socket resolution precedence and defaults" {
+    assert resolve_socket(.None, .Some("/s.sock"), .Some("/env"), .Some("/home")) == .Some("/s.sock")
+    assert resolve_socket(.Some("/h"), .None, .Some("/env"), .Some("/home")) == .Some("/h/run/coordinator.sock")
+    assert resolve_socket(.None, .None, .Some("/env/"), .Some("/home")) == .Some("/env/run/coordinator.sock")
+    assert resolve_socket(.None, .None, .None, .Some("/home")) == .Some("/home/.hope/run/coordinator.sock")
+    assert resolve_socket(.None, .None, .None, .None) is .None
+}
+
+test "workspace resolution keeps absolute and joins relative to cwd" {
+    assert ws(.Some("/abs/proj"), "/cwd") == "/abs/proj"
+    assert ws(.Some("proj"), "/cwd") == "/cwd/proj"
+    assert ws(.None, "/cwd") == "/cwd"
+}
+
+test "response parsing validates version, request id and result/error exclusivity" {
+    let ok = parse_response("r1", "{\"version\":1,\"request_id\":\"r1\",\"result\":{\"ok\":true}}")?
+    assert ok.error_code is .None
+    let v = unwrap_reply(move ok)?
+    assert v.get_view("ok") is .Some(_)
+
+    let err = parse_response("r2", "{\"version\":1,\"request_id\":\"r2\",\"error\":{\"code\":\"HOPE_INVALID_STATE\",\"message\":\"bad state\"}}")?
+    assert err.result is .None
+    assert err.error_code is .Some("HOPE_INVALID_STATE")
+    let code: u8 = try {
+        let _ = unwrap_reply(move err)?
+        0
+    } catch {
+        CliError.Usage { .. } => 2u8,
+        CliError.Environment { .. } => 3u8,
+        CliError.Coordinator { .. } => 7u8,
+    }
+    assert code == 7
+
+    let bad_version: bool = try {
+        let _ = parse_response("r3", "{\"version\":2,\"request_id\":\"r3\",\"result\":{}}")?
+        false
+    } catch { CliError.Coordinator { message } => message.contains("version"), _ => false }
+    assert bad_version
+    let bad_id: bool = try {
+        let _ = parse_response("r4", "{\"version\":1,\"request_id\":\"other\",\"result\":{}}")?
+        false
+    } catch { CliError.Coordinator { message } => message.contains("request_id"), _ => false }
+    assert bad_id
+    let bad_both: bool = try {
+        let _ = parse_response("r5", "{\"version\":1,\"request_id\":\"r5\",\"result\":{},\"error\":{\"code\":\"X\",\"message\":\"y\"}}")?
+        false
+    } catch { CliError.Coordinator { message } => message.contains("malformed"), _ => false }
+    assert bad_both
+}
+
+test "verification failure detection from events" {
+    let v1: std.json.Value = std.json.Value.parse("{\"session\":{\"state\":\"FAILED\"},\"events\":[{\"seq\":1,\"type\":\"session.state_changed\",\"payload\":{\"to\":\"FAILED\",\"reason\":\"build_failed\"}}]}")?
+    assert !looks_like_verification_failure(v1)
+    let v2: std.json.Value = std.json.Value.parse("{\"session\":{\"state\":\"FAILED\"},\"events\":[{\"seq\":1,\"type\":\"session.state_changed\",\"payload\":{\"code\":\"HOPE_VERIFY_FAILED\"}}]}")?
+    assert looks_like_verification_failure(v2)
+    let v3: std.json.Value = std.json.Value.parse("{\"session\":{\"state\":\"FAILED\"},\"events\":[{\"seq\":1,\"type\":\"session.state_changed\",\"payload\":{\"reason\":\"verification_failed\"}}]}")?
+    assert looks_like_verification_failure(v3)
+    let v4: std.json.Value = std.json.Value.parse("{\"session\":{\"state\":\"FAILED\"},\"events\":[]}")?
+    assert !looks_like_verification_failure(v4)
+}
+
+test "report text includes session state workspace and events" {
+    let r: std.json.Value = std.json.Value.parse("{\"kind\":\"session\",\"session\":{\"id\":\"s-1\",\"state\":\"SUCCEEDED\",\"workspace_id\":\"/w\",\"spec\":{\"artifact\":\"apk\",\"priority\":\"high\",\"mode\":\"balanced\"},\"created_at\":10,\"updated_at\":20},\"events\":[{\"seq\":1,\"type\":\"session.created\"},{\"seq\":2,\"type\":\"session.state_changed\"}]}")?
+    let text: str = report_text(r)
+    assert text.contains("session s-1\n")
+    assert text.contains("state SUCCEEDED\n")
+    assert text.contains("workspace /w\n")
+    assert text.contains("events 2\n")
+    assert text.contains("  2 session.state_changed\n")
+}
+
+test "frame_bytes writes big-endian length header" {
+    let body: str = "{\"a\":1}"
+    let f: Vec<u8> = frame_bytes(body)?
+    assert f.len() == body.len() + 4
+    let view: [u8] = f.view_of()
+    assert std.bytes.load_u32_be(view, 0) == body.len().to_u32()
+}

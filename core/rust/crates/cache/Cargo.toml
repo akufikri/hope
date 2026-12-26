@@ -1,0 +1,14 @@
+[package]
+name = "hope-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+hope-state = { path = "../state" }
+hope-governor = { path = "../governor" }
+blake3 = "=1.8.9"
+
+[dev-dependencies]
+tempfile.workspace = true

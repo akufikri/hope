@@ -1,0 +1,27 @@
+[package]
+name = "hope-coordinator"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hope-coordinator"
+path = "src/main.rs"
+
+[[bin]]
+name = "hope-client"
+path = "src/bin/hope-client.rs"
+
+[dependencies]
+hope-ipc = { path = "../ipc" }
+hope-telemetry = { path = "../telemetry" }
+hope-process = { path = "../process" }
+hope-governor = { path = "../governor" }
+hope-state = { path = "../state" }
+hope-adapters = { path = "../adapters" }
+hope-artifact = { path = "../artifact" }
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

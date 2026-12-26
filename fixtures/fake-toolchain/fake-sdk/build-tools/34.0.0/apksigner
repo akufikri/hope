@@ -1,0 +1,35 @@
+#!/bin/sh
+# Fake apksigner for Hope fixtures. Usage: apksigner verify --verbose <file>
+# Accepts files whose first line starts with PK-VALID; rejects UNSIGNED/other.
+if [ "${1:-}" != "verify" ]; then
+  echo "fake apksigner: only 'verify' is supported" >&2
+  exit 2
+fi
+FILE=""
+for arg in "$@"; do
+  case "$arg" in
+    verify|--verbose|-v|--print-certs) ;;
+    --min-sdk-version=*) ;;
+    *) FILE="$arg" ;;
+  esac
+done
+if [ -z "$FILE" ] || [ ! -f "$FILE" ]; then
+  echo "fake apksigner: file not found: $FILE" >&2
+  exit 2
+fi
+FIRST_LINE="$(head -n 1 "$FILE")"
+case "$FIRST_LINE" in
+  PK-VALID*)
+    echo "Verifies"
+    echo "Verified using v2 scheme (APK Signature Scheme v2): true"
+    exit 0
+    ;;
+  UNSIGNED*)
+    echo "DOES NOT VERIFY: no signatures found" >&2
+    exit 1
+    ;;
+  *)
+    echo "DOES NOT VERIFY: invalid signature" >&2
+    exit 1
+    ;;
+esac

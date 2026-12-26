@@ -1,0 +1,3 @@
+# Compiled native binaries (build outputs, not source)
+/cli/hope
+/policy/hope-policy

@@ -1,0 +1,8 @@
+{
+  "name": "hope-fixture-flavored",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "react-native": "0.73.0"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "hope-artifact"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+hope-process = { path = "../process" }
+
+[dev-dependencies]
+tempfile.workspace = true

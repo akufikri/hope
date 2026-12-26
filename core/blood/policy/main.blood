@@ -1,0 +1,70 @@
+/// Framed stdio entry point for the Blood policy worker (`hope-policy`).
+///
+/// Frame: 4-byte unsigned big-endian length + UTF-8 JSON, max 1 MiB.
+/// Handles sequential requests until EOF or a clean `shutdown`; malformed or
+/// oversized frames exit non-zero (fail closed) with a diagnostic on stderr.
+namespace hope_policy
+
+priv fn read_frame() -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError, FrameError } {
+    let header: std.bytes.Bytes = std.bytes.Bytes.new()
+    while header.len() < 4 {
+        let need: u64 = 4 - header.len()
+        let n: u64 = std.sys.Stdio.read_in_max(mut header, need)?
+        if n == 0 {
+            if header.len() == 0 { return .None }
+            fail .Malformed { message: "truncated frame header" }
+        }
+    }
+    let hb: [u8] = header.view_of()
+    let length: u64 = std.bytes.load_u32_be(hb, 0).to_u64()
+    if length == 0 { fail .Malformed { message: "zero-length frame" } }
+    if length > MAX_FRAME_BYTES { fail .Malformed { message: "frame length ${length} exceeds 1 MiB" } }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    while body.len() < length {
+        let need: u64 = length - body.len()
+        let n: u64 = std.sys.Stdio.read_in_max(mut body, need)?
+        if n == 0 { fail .Malformed { message: "truncated frame body" } }
+    }
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+priv fn write_frame(body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(body)
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, FrameError } {
+    loop {
+        match read_frame()? {
+            .None => return 0,
+            .Some(payload) => {
+                let outcome: Outcome = dispatch_payload(payload.view_of())
+                if outcome.diagnostic.len() > 0 {
+                    std.sys.Stdio.eprintln("hope-policy: ${outcome.diagnostic}")
+                }
+                match outcome.response {
+                    .Some(body) => write_frame(body)?,
+                    .None => (),
+                }
+                if outcome.stop { return outcome.exit_code }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { serve()? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("hope-policy: stdio I/O failure")
+                1
+            },
+            FrameError.Malformed { message } => {
+                std.sys.Stdio.eprintln("hope-policy: ${message}")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,351 @@
+/// Policy worker request handling for `hope_policy`.
+///
+/// Wire contract (protocol 1, framed stdio):
+///   hello            -> {"version":1,"request_id":...,"result":{"worker":"blood-policy","protocol":1}}
+///   policy.propose   -> result {"proposals":[{snapshot_generation,candidate_id,session_id,
+///                        memory_bytes,cpu_units,disk_bytes}]}
+///   shutdown         -> result {"shutdown":true} then process exits 0
+///   errors           -> {"version":1,"request_id":...,"error":{"code":"HOPE_...","message":...}}
+///
+/// Malformed frames are rejected by the framed loop before dispatch and exit non-zero.
+/// A valid envelope with version != 1 receives HOPE_PROTOCOL_MISMATCH and stops fail-closed.
+/// Request-level validation errors answer HOPE_REQUEST_INVALID and keep the worker serving.
+namespace hope_policy
+
+pub const WORKER_NAME: str = "blood-policy"
+pub const WORKER_PROTOCOL: u64 = 1
+pub const MAX_FRAME_BYTES: u64 = 1_048_576
+
+@derive(std.Show)
+pub enum WorkerError { Invalid { message: str } }
+
+@derive(std.Show)
+pub enum FrameError { Malformed { message: str } }
+
+@derive(std.Show)
+pub struct Outcome {
+    pub response: Option<str>,
+    pub stop: bool,
+    pub exit_code: u8,
+    pub diagnostic: str,
+}
+
+priv fn fatal(message: str) -> Outcome {
+    Outcome { response: .None, stop: true, exit_code: 1, diagnostic: message.clone() }
+}
+
+priv fn reply(response: str, stop: bool, exit_code: u8) -> Outcome {
+    Outcome { response: .Some(response.clone()), stop, exit_code, diagnostic: "".clone() }
+}
+
+pub fn ok_response(request_id: str, result: std.json.Value) -> str {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("version", std.json.Value.from_u64(1))
+    o.push("request_id", std.json.Value.Str { value: request_id.clone() })
+    o.push("result", result)
+    std.json.encode(o.finish())
+}
+
+pub fn error_response(request_id: str, code: str, message: str) -> str {
+    let e: std.json.ObjectBuilder = std.json.object()
+    e.push("code", std.json.Value.Str { value: code.clone() })
+    e.push("message", std.json.Value.Str { value: message.clone() })
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("version", std.json.Value.from_u64(1))
+    o.push("request_id", std.json.Value.Str { value: request_id.clone() })
+    o.push("error", e.finish())
+    std.json.encode(o.finish())
+}
+
+priv fn has_control(s: str) -> bool {
+    let bytes: [u8] = std.bytes.of_str(s).view_of()
+    for b in bytes {
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn req_str(v: view std.json.Value, key: str) -> str fails { WorkerError } {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => fail .Invalid { message: "${key} must be a string" },
+        },
+        .None => fail .Invalid { message: "missing required field ${key}" },
+    }
+}
+
+priv fn opt_str(v: view std.json.Value, key: str) -> Option<str> fails { WorkerError } {
+    match v.get_view(key) {
+        .None => .None,
+        .Some(x) => if x.is_null() { .None } else {
+            match x.as_str() {
+                .Some(s) => .Some(s),
+                .None => fail .Invalid { message: "${key} must be a string or null" },
+            }
+        },
+    }
+}
+
+priv fn req_u64(v: view std.json.Value, key: str) -> u64 fails { WorkerError } {
+    match v.get_view(key) {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n,
+            .None => fail .Invalid { message: "${key} must be an unsigned integer" },
+        },
+        .None => fail .Invalid { message: "missing required field ${key}" },
+    }
+}
+
+priv fn opt_u64(v: view std.json.Value, key: str) -> Option<u64> fails { WorkerError } {
+    match v.get_view(key) {
+        .None => .None,
+        .Some(x) => if x.is_null() { .None } else {
+            match x.as_u64() {
+                .Some(n) => .Some(n),
+                .None => fail .Invalid { message: "${key} must be an unsigned integer or null" },
+            }
+        },
+    }
+}
+
+priv fn to_u32(n: u64, key: str) -> u32 fails { WorkerError } {
+    if n > 4_294_967_295 { fail .Invalid { message: "${key} exceeds u32 range" } }
+    n.to_u32()
+}
+
+priv fn req_u32(v: view std.json.Value, key: str) -> u32 fails { WorkerError } {
+    let n: u64 = req_u64(v, key)?
+    to_u32(n, key)?
+}
+
+priv fn opt_u32(v: view std.json.Value, key: str) -> Option<u32> fails { WorkerError } {
+    match opt_u64(v, key)? {
+        .None => .None,
+        .Some(n) => .Some(to_u32(n, key)?),
+    }
+}
+
+priv fn opt_bool(v: view std.json.Value, key: str) -> Option<bool> fails { WorkerError } {
+    match v.get_view(key) {
+        .None => .None,
+        .Some(x) => if x.is_null() { .None } else {
+            match x.as_bool() {
+                .Some(b) => .Some(b),
+                .None => fail .Invalid { message: "${key} must be a boolean or null" },
+            }
+        },
+    }
+}
+
+priv fn parse_snapshot(v: view std.json.Value) -> hope_scheduler.Snapshot fails { WorkerError } {
+    if !v.is_object() { fail .Invalid { message: "snapshot must be an object" } }
+    let generation: u64 = req_u64(v, "generation")?
+    let pressure_str: str = req_str(v, "pressure")?
+    let pressure = match hope_scheduler.parse_pressure(pressure_str) {
+        .Some(p) => p,
+        .None => fail .Invalid { message: "unknown pressure state ${pressure_str}" },
+    }
+    let av = match v.get_view("admission") {
+        .Some(x) => x,
+        .None => fail .Invalid { message: "missing required field admission" },
+    }
+    if !av.is_object() { fail .Invalid { message: "admission must be an object" } }
+    let light_str: str = req_str(av, "light")?
+    let heavy_str: str = req_str(av, "heavy")?
+    let admission_light = match hope_scheduler.parse_admission(light_str) {
+        .Some(a) => a,
+        .None => fail .Invalid { message: "unknown admission.light ${light_str}" },
+    }
+    let admission_heavy = match hope_scheduler.parse_admission(heavy_str) {
+        .Some(a) => a,
+        .None => fail .Invalid { message: "unknown admission.heavy ${heavy_str}" },
+    }
+    let maintenance_deferred: bool = match opt_bool(av, "maintenance_deferred")? {
+        .Some(b) => b,
+        .None => false,
+    }
+    let heavy_percent_u64: u64 = match opt_u64(v, "heavy_memory_percent")? {
+        .Some(n) => to_u32(n, "heavy_memory_percent")?.to_u64(),
+        .None => 25u64,
+    }
+    let heavy_pct: u32 = if heavy_percent_u64 < 1 { 1 } else if heavy_percent_u64 > 100 { 100 } else { heavy_percent_u64.to_u32() }
+    let cv = match v.get_view("capacity") {
+        .Some(x) => x,
+        .None => fail .Invalid { message: "missing required field capacity" },
+    }
+    if !cv.is_object() { fail .Invalid { message: "capacity must be an object" } }
+    let memory_capacity_bytes: Option<u64> = opt_u64(cv, "memory_bytes")?
+    let cpu_capacity_units: Option<u32> = opt_u32(cv, "cpu_units")?
+    let reserved_memory_bytes: u64 = req_u64(v, "reserved_memory_bytes")?
+    let reserved_cpu_units: u32 = req_u32(v, "reserved_cpu_units")?
+    let available_memory_bytes: Option<u64> = opt_u64(v, "available_memory_bytes")?
+    let available_cpu_units: Option<u32> = opt_u32(v, "available_cpu_units")?
+    let _disk_available_bytes: Option<u64> = opt_u64(v, "disk_available_bytes")?
+    let disk_capacity_bytes: Option<u64> = opt_u64(v, "disk_capacity_bytes")?
+    let active_reservations: u64 = req_u64(v, "active_reservations")?
+    let heavy_reservations: u64 = req_u64(v, "heavy_reservations")?
+    hope_scheduler.Snapshot {
+        generation,
+        pressure,
+        admission_light,
+        admission_heavy,
+        maintenance_deferred,
+        heavy_memory_percent: heavy_pct,
+        memory_capacity_bytes,
+        cpu_capacity_units,
+        reserved_memory_bytes,
+        reserved_cpu_units,
+        available_memory_bytes,
+        available_cpu_units,
+        disk_capacity_bytes,
+        active_reservations,
+        heavy_reservations,
+    }
+}
+
+priv fn parse_candidate(v: view std.json.Value) -> hope_scheduler.Candidate fails { WorkerError } {
+    if !v.is_object() { fail .Invalid { message: "candidate must be an object" } }
+    let session_id: str = req_str(v, "session_id")?
+    if session_id.len() == 0 || session_id.len() > 128 || has_control(session_id) {
+        fail .Invalid { message: "candidate.session_id must be 1..=128 bytes without control characters" }
+    }
+    let candidate_id: Option<str> = opt_str(v, "candidate_id")?
+    let priority_str: str = req_str(v, "priority")?
+    let priority = match hope_scheduler.parse_priority(priority_str) {
+        .Some(p) => p,
+        .None => fail .Invalid { message: "candidate.priority must be low, normal, high or critical" },
+    }
+    let age_ms: u64 = req_u64(v, "age_ms")?
+    let memory_bytes: u64 = req_u64(v, "memory_bytes")?
+    let cpu_units: u32 = req_u32(v, "cpu_units")?
+    let disk_bytes: u64 = req_u64(v, "disk_bytes")?
+    let io_share_permille: Option<u64> = opt_u64(v, "io_share_permille")?
+    hope_scheduler.Candidate {
+        session_id,
+        candidate_id,
+        priority,
+        age_ms,
+        memory_bytes,
+        cpu_units,
+        disk_bytes,
+        io_share_permille,
+    }
+}
+
+priv fn parse_candidates(params: view std.json.Value) -> Vec<hope_scheduler.Candidate> fails { WorkerError } {
+    let arr = match params.get_view("candidates") {
+        .Some(x) => x,
+        .None => fail .Invalid { message: "missing required field candidates" },
+    }
+    if !arr.is_array() { fail .Invalid { message: "candidates must be an array" } }
+    let out: Vec<hope_scheduler.Candidate> = []
+    for i in 0..arr.len() {
+        let item = match arr.at_view(i) {
+            .Some(x) => x,
+            .None => fail .Invalid { message: "candidate index out of bounds" },
+        }
+        out.push(parse_candidate(item)?)
+    }
+    out
+}
+
+priv fn propose(params: view std.json.Value) -> Vec<hope_scheduler.Proposal> fails { WorkerError } {
+    if !params.is_object() { fail .Invalid { message: "params must be an object" } }
+    let snap_view = match params.get_view("snapshot") {
+        .Some(x) => x,
+        .None => fail .Invalid { message: "missing required field snapshot" },
+    }
+    let snapshot: hope_scheduler.Snapshot = parse_snapshot(snap_view)?
+    let candidates: Vec<hope_scheduler.Candidate> = parse_candidates(params)?
+    hope_scheduler.schedule(snapshot, move candidates)
+}
+
+priv fn proposals_value(move props: Vec<hope_scheduler.Proposal>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for p in move props {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("snapshot_generation", std.json.Value.from_u64(p.snapshot_generation))
+        o.push("candidate_id", std.json.Value.Str { value: p.candidate_id })
+        o.push("session_id", std.json.Value.Str { value: p.session_id })
+        o.push("memory_bytes", std.json.Value.from_u64(p.memory_bytes))
+        o.push("cpu_units", std.json.Value.from_u64(p.cpu_units.to_u64()))
+        o.push("disk_bytes", std.json.Value.from_u64(p.disk_bytes))
+        items.push(o.finish())
+    }
+    let out: std.json.ObjectBuilder = std.json.object()
+    out.push("proposals", std.json.Value.List { items })
+    out.finish()
+}
+
+priv fn hello_result() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("worker", std.json.Value.Str { value: "blood-policy" })
+    o.push("protocol", std.json.Value.from_u64(WORKER_PROTOCOL))
+    o.finish()
+}
+
+priv fn shutdown_result() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("shutdown", std.json.Value.Bool { value: true })
+    o.finish()
+}
+
+priv struct Envelope { version: u64, request_id: str, method: str }
+
+priv fn parse_envelope(root: view std.json.Value) -> Envelope fails { WorkerError } {
+    if !root.is_object() { fail .Invalid { message: "request must be a JSON object" } }
+    let version: u64 = req_u64(root, "version")?
+    let request_id: str = req_str(root, "request_id")?
+    if request_id.len() == 0 || request_id.len() > 128 || has_control(request_id) {
+        fail .Invalid { message: "request_id must be 1..=128 bytes without control characters" }
+    }
+    let method: str = req_str(root, "method")?
+    if method.len() == 0 || method.len() > 64 || has_control(method) {
+        fail .Invalid { message: "method must be 1..=64 bytes without control characters" }
+    }
+    match root.get_view("params") {
+        .None => (),
+        .Some(p) => if !p.is_null() && !p.is_object() {
+            fail .Invalid { message: "params must be a JSON object" }
+        },
+    }
+    Envelope { version, request_id, method }
+}
+
+/// Dispatches one complete frame payload (UTF-8 JSON bytes). Never fails: returns
+/// either a reply to write, a fatal outcome, or a clean shutdown.
+pub fn dispatch_payload(bytes: [u8]) -> Outcome {
+    let root: std.json.Value = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => return fatal("malformed JSON payload".clone())
+    }
+    let env: Envelope = try { parse_envelope(root)? } catch {
+        WorkerError.Invalid { message } => return fatal(message)
+    }
+    if env.version != 1 {
+        let body: str = error_response(env.request_id, "HOPE_PROTOCOL_MISMATCH", "unsupported protocol version ${env.version}; expected 1")
+        return reply(body, true, 1)
+    }
+    if env.method == "hello" {
+        return reply(ok_response(env.request_id, hello_result()), false, 0)
+    }
+    if env.method == "shutdown" {
+        return reply(ok_response(env.request_id, shutdown_result()), true, 0)
+    }
+    if env.method == "policy.propose" {
+        let params = match root.get_view("params") {
+            .Some(p) => p,
+            .None => return reply(error_response(env.request_id, "HOPE_REQUEST_INVALID", "missing required field params"), false, 0),
+        }
+        let proposals: Vec<hope_scheduler.Proposal> = try { propose(params)? } catch {
+            WorkerError.Invalid { message } => return reply(error_response(env.request_id, "HOPE_REQUEST_INVALID", message), false, 0)
+        }
+        let body: str = ok_response(env.request_id, proposals_value(move proposals))
+        if body.len() > MAX_FRAME_BYTES {
+            return reply(error_response(env.request_id.clone(), "HOPE_FRAME_TOO_LARGE", "proposal response exceeds 1 MiB"), false, 0)
+        }
+        return reply(body, false, 0)
+    }
+    let msg: str = "unknown method ${env.method}"
+    reply(error_response(env.request_id, "HOPE_UNKNOWN_METHOD", msg), false, 0)
+}

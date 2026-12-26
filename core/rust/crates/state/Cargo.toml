@@ -1,0 +1,14 @@
+[package]
+name = "hope-state"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+libc.workspace = true
+hope-process = { path = "../process" }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/ipc",
+  "crates/telemetry",
+  "crates/process",
+  "crates/governor",
+  "crates/state",
+  "crates/artifact",
+  "crates/adapters",
+  "crates/cache",
+  "crates/coordinator",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+libc = "=0.2.192"
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
+tempfile = "=3.27.0"

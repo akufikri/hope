@@ -1,0 +1,15 @@
+android {
+    namespace "com.hope.fixture"
+    defaultConfig {
+        applicationId "com.hope.fixture"
+        versionCode 1
+        versionName "1.0"
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+        debug {
+        }
+    }
+}

@@ -1,0 +1,294 @@
+# Hope Blood core
+
+Blood 0.0.23 implementation of the planner, scheduler policy, framed policy
+worker and `hope` CLI described in `docs/CORE.md`, `docs/CLI-SPEC.md`,
+`docs/SCHEDULER-ALGORITHM.md`, `docs/IPC-PROTOCOL.md` and `docs/SECURITY.md`.
+
+## Layout
+
+- `workspace.blood` - workspace with members `planner`, `scheduler`, `policy`, `cli`.
+- `planner/` - pure conservative demand planner (`hope_planner`).
+- `scheduler/` - pure admission scheduler (`hope_scheduler`).
+- `policy/` - framed stdio policy worker (`hope_policy`), binary build output `policy/hope-policy`.
+- `cli/` - `hope` CLI (`hope_cli`), binary build output `cli/hope`.
+
+The Rust core in `core/rust/` remains the authoritative owner of reservations,
+processes, state and the Unix socket. Blood proposes admissions from immutable
+snapshot generations and serves the CLI protocol client.
+
+## Build and test
+
+Run from `core/blood`:
+
+```sh
+blood check
+blood test --engine native
+blood build hope_policy.main -o policy/hope-policy
+blood build hope_cli.main -o cli/hope
+```
+
+Observed on this checkout (macOS arm64, `blood 0.0.23 (#d1b78d0b)`):
+
+```text
+$ blood check
+ok: check
+$ blood test --engine native
+ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+$ blood build hope_policy.main -o policy/hope-policy
+ok: built hope_policy.main -> policy/hope-policy
+$ blood build hope_cli.main -o cli/hope
+ok: built hope_cli.main -> cli/hope
+```
+
+Per-package tests can be run with `blood test planner --engine native`,
+`blood test scheduler --engine native`, `blood test policy --engine native`
+and `blood test cli --engine native`.
+
+## Planner (`hope_planner`)
+
+Input is `Demand { framework, variant, declared_memory_bytes, declared_cpu_units,
+declared_disk_bytes }`; output is `Estimate.Known { memory_bytes, cpu_units,
+disk_bytes }` or `Estimate.Unknown`.
+
+Documented formula (provisional and unvalidated, no fake measured precision):
+
+- Recognised frameworks (case-insensitive): `react-native` (`reactnative`, `rn`),
+  `expo`, `android-gradle` (`gradle`, `android`), `flutter`, `kotlin`.
+  Any other framework yields `Estimate.Unknown`.
+- Baseline when a declared value is absent or zero: memory 2 GiB, CPU 2 units,
+  disk 2 GiB.
+- Variant margins:
+  - `debug`: memory x5/4, disk x3/2, CPU +0
+  - `release`: memory x3/2, disk x2, CPU +1
+  - `profile`: memory x5/4, disk x3/2, CPU +1
+  - unknown variant: memory x3/2, disk x2, CPU +1
+- Memory is rounded up to 16 MiB, disk up to 64 MiB, CPU is at least 1.
+- `Estimate.Unknown` means the scheduler must run the workload alone
+  (conservative single-session policy).
+
+## Scheduler (`hope_scheduler`)
+
+Pure `schedule(snapshot, candidates) -> Vec<Proposal>`, plus pure helpers:
+
+- Priority weights (provisional): `low=1`, `normal=2`, `high=4`, `critical=8`.
+- Dominant share in permille: `max(memory_share, cpu_share, io_share_permille
+  if provided)`, where shares are `part * 1000 / capacity` capped at 1000.
+- Aging boost: `min(age_ms * 1000 / 300000, 1000)` permille. Effective weight is
+  `priority_weight * (1000 + age_bonus_permille)`; score is
+  `dominant_share_permille * 1_000_000 / effective_weight` (lower wins).
+  Ties: older `age_ms`, then higher priority, then `session_id` ascending.
+- Admission matrix from snapshot `admission` plus governor-equivalent heavy
+  classification using `snapshot.heavy_memory_percent` (default 25, clamped
+  1..=100; memory demand above that percent of memory capacity, or memory
+  capacity unknown; CPU demand > half CPU capacity):
+  - light allowed iff `admission.light == allowed`
+  - heavy allowed iff `admission.heavy == allowed`, or `reduced` and
+    `heavy_reservations == 0`; `closed` blocks heavy, `closed` light blocks all.
+- Bounded backfill: the oldest individually feasible candidate has its demand
+  reserved while ranking earlier candidates; a candidate that would leave less
+  than that reservation is skipped, so the oldest feasible job is not starved.
+  Cumulative planned memory, CPU and disk never exceed snapshot available
+  capacity; candidates that do not fit are skipped.
+- Unknown demand (`memory_bytes == 0`) is eligible only when
+  `active_reservations == 0` and `heavy_reservations == 0`; it is proposed alone
+  with all available memory (and available CPU when its CPU demand is zero), or
+  skipped when capacity is unknown/zero or pressure blocks it. If it is the
+  oldest feasible candidate, the snapshot emits only that exclusive proposal.
+- Every proposal carries `snapshot_generation = snapshot.generation`;
+  `proposal_is_fresh(proposal, current_generation)` detects stale proposals.
+- `candidate_id` defaults to `blood-policy-<session_id>-<generation>` unless a
+  candidate supplies one.
+
+Tests cover fairness, aging, bounded backfill, capacity/never-exceed, stale
+generation, unknown-once, pressure matrix and oscillation, missing capacity,
+optional io share and heavy thresholds.
+
+## Policy worker (`hope_policy`)
+
+Binary: `policy/hope-policy`. Framed stdio protocol v1: 4-byte unsigned
+big-endian length + UTF-8 JSON body, max 1 MiB (`MAX_FRAME_BYTES`). The worker
+keeps serving sequential requests until EOF or `shutdown`.
+
+Requests and responses:
+
+```json
+{"version":1,"request_id":"r1","method":"hello","params":{}}
+{"version":1,"request_id":"r1","result":{"worker":"blood-policy","protocol":1}}
+
+{"version":1,"request_id":"r2","method":"policy.propose","params":{
+  "snapshot": { "generation": 9, "pressure": "normal",
+    "admission": {"light":"allowed","heavy":"allowed","maintenance_deferred":false},
+    "heavy_memory_percent": 25,
+    "capacity": {"memory_bytes":1000,"cpu_units":10,"memory_cap_bytes":null},
+    "reserved_memory_bytes":0,"reserved_cpu_units":0,
+    "available_memory_bytes":1000,"available_cpu_units":10,
+    "disk_available_bytes":1000,"disk_capacity_bytes":1000,
+    "active_reservations":0,"heavy_reservations":0 },
+  "candidates": [
+    {"session_id":"s1","priority":"high","age_ms":0,"memory_bytes":100,
+     "cpu_units":1,"disk_bytes":10}
+  ]}}
+{"version":1,"request_id":"r2","result":{"proposals":[
+  {"snapshot_generation":9,"candidate_id":"blood-policy-s1-9",
+   "session_id":"s1","memory_bytes":100,"cpu_units":1,"disk_bytes":10}]}}
+
+{"version":1,"request_id":"r3","method":"shutdown","params":{}}
+{"version":1,"request_id":"r3","result":{"shutdown":true}}
+```
+
+Optional candidate fields accepted: `candidate_id` (string or null) and
+`io_share_permille` (unsigned integer or null). Unknown candidate fields are
+ignored.
+
+Error responses use `{"version":1,"request_id":"...","error":{"code":"HOPE_...","message":"..."}}`:
+
+- `HOPE_REQUEST_INVALID` for valid envelopes with invalid/missing policy params
+  (worker keeps serving).
+- `HOPE_UNKNOWN_METHOD` for unsupported methods (worker keeps serving).
+- `HOPE_PROTOCOL_MISMATCH` for a valid envelope with `version != 1`; it writes the
+  error response then stops with exit code 1 (fail closed).
+- `HOPE_FRAME_TOO_LARGE` for a proposal response that would exceed 1 MiB.
+
+Malformed/oversized frames exit non-zero fail-closed before dispatch (stderr
+diagnostic, no response): zero length, length > 1 MiB, truncated header/body,
+invalid UTF-8/JSON. A clean EOF at a frame boundary exits 0.
+
+Observed worker checks (run from `core/blood`):
+
+- valid sequential `hello` -> `policy.propose` -> `shutdown`: exit 0 with three
+  framed responses; `shutdown` returns `{"shutdown":true}` and exits 0.
+- persistent loop: unknown method followed by `hello` on one process returns
+  `HOPE_UNKNOWN_METHOD` then a successful `hello` (exit 0); invalid
+  `policy.propose` followed by valid `policy.propose` and `shutdown` keeps
+  serving and exits 0.
+- bad version 2: `HOPE_PROTOCOL_MISMATCH` frame, exit 1.
+- malformed JSON, oversized declared length (1048577), zero length, truncated
+  header (`0000`), truncated body, invalid UTF-8: exit 1 with diagnostics.
+
+No Blood stdlib blocker was found: persistent framing works with
+`std.sys.Stdio.read_in_max` in an exact-length loop over small `Bytes` buffers
+(there is no `read_exact` in the stdlib, so the worker implements the bounded
+loop itself).
+
+## CLI (`hope_cli`)
+
+Binary: `cli/hope`. Build command: `blood build hope_cli.main -o cli/hope`.
+
+Socket selection precedence:
+
+1. `--socket PATH`
+2. `--home DIR` -> `DIR/run/coordinator.sock`
+3. `$HOPE_HOME` -> `$HOPE_HOME/run/coordinator.sock`
+4. `$HOME` -> `$HOME/.hope/run/coordinator.sock`
+
+Commands implemented per `docs/CLI-SPEC.md`:
+
+```sh
+hope doctor
+hope build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] \
+           [--priority low|normal|high|critical] [--workspace PATH]
+hope sessions list
+hope sessions pause SESSION_ID
+hope sessions resume SESSION_ID
+hope sessions cancel SESSION_ID
+hope report SESSION_ID [--format json|text]
+hope governor snapshot
+```
+
+- `doctor` connects, performs `hello`, calls `governor.snapshot`, and prints one
+  JSON object `{ok, socket, hello, governor}` to stdout.
+- `build` submits `session.submit` with canonical/absolute workspace (default
+  current directory), artifact (default `apk`), priority, mode and optional
+  variant. Foreground mode polls `session.status` every 200 ms until terminal.
+  Ctrl-C (SIGINT/SIGTERM) sends `session.cancel` for that session and exits 6.
+  Terminal `SUCCEEDED` prints final status JSON and exits 0; `FAILED` prints
+  status and exits 4 (or 5 when events indicate verification failure:
+  `HOPE_VERIFY_FAILED`, reason/type containing verification failure, or
+  stage/phase `verify`); `CANCELLED` prints status and exits 6.
+- `sessions list|pause|resume|cancel` map to the corresponding protocol methods
+  and print result JSON.
+- `report ID` calls `report.get`; `--format json` (default) prints the raw result
+  JSON, `--format text` prints stable `key value` lines plus event list.
+- `governor snapshot` calls `governor.snapshot` and prints result JSON.
+- `governor set` is rejected with a clear unsupported diagnostic and exit 2:
+  IPC protocol v1 has `governor.snapshot` only, no `governor.set` method (checked
+  in `core/rust/crates/ipc/src/protocol.rs`).
+- `top` (P1) and `benchmark` (H02/H13) return clear unsupported diagnostics and
+  exit 2; no results are fabricated.
+- Secret-looking flags (containing password/passwd/secret/token/keystore/
+  storepass/keypass/signing-key/api-key/private-key) are rejected before
+  dispatch with exit 2. Signing secrets are never accepted as CLI arguments.
+
+Output/exit contract:
+
+- stdout carries machine-readable JSON (or explicit `report --format text`
+  output); diagnostics go to stderr.
+- Exit codes: 0 success, 2 usage/unsupported, 3 environment/connect failure or
+  unsupported project/toolchain, 4 build failure, 5 verification, 6 cancellation,
+  7 coordinator/protocol failure or other coordinator-reported errors.
+- Requests use unique `request_id`s including pid, wall-clock stamp and a
+  monotonic nanos suffix; responses are validated for version 1, matching
+  `request_id`, and exactly one of `result`/`error` before use.
+
+## Observed verification summary
+
+- `blood check` and `blood test --engine native`: 39/39 tests pass.
+- Policy worker framed checks listed above: all passed/rejected as documented.
+- CLI against absent socket: `hope doctor` prints reachability diagnostic to
+  stderr and exits 3.
+- Real integration (Rust coordinator at
+  `core/rust/target/debug/hope-coordinator --policy-worker
+  core/blood/policy/hope-policy`, fake SDK/JDK/verifiers from `fixtures/`,
+  temp copy of `rn-expo-app` / `rn-expo-flavored`):
+  - `hope doctor`: exit 0, `ok=true`, `hello.policy = {engine:"blood-policy",
+    healthy:true}`, platform `macos`, governor capacity memory 2013265920
+    (1920 MiB), CPU 8, heavy_memory_percent 25.
+  - `hope governor snapshot`: exit 0. Feeding the real snapshot plus a
+    coordinator-style unknown-demand candidate (60% of capacity =
+    1207959552 bytes) to `policy/hope-policy` produced
+    `{"proposals":[{"snapshot_generation":0,"candidate_id":"blood-policy-s-real-0",
+    "session_id":"s-real","memory_bytes":1207959552,"cpu_units":1,"disk_bytes":0}]}`
+    and `shutdown` returned `{"shutdown":true}`, exit 0.
+  - `hope build --apk` on `rn-expo-app`: exit 0, state `SUCCEEDED`, transitions
+    `QUEUED -> RESERVED -> RUNNING -> VERIFYING -> SUCCEEDED`, reservation null,
+    `artifact.verification.verified=true` (`apksigner`, `app-release.apk`).
+  - `hope build --aab` on `rn-expo-app`: exit 0, state `SUCCEEDED`,
+    `artifact.verification.verified=true` (`jarsigner`, `app-release.aab`).
+  - unsigned fixture (`.fixture-unsigned`): exit 5, state `FAILED`,
+    `artifact.verification.code=HOPE_VERIFY_FAILED`, never `SUCCEEDED`.
+  - failing Gradle fixture (`.fixture-fail`): exit 4, state `FAILED`,
+    `error_code=HOPE_BUILD_FAILED`, exit_code 1, reservation null.
+  - slow fixture (`.fixture-slow`): reached `RUNNING`, SIGINT sent
+    `session.cancel`, exit 6, state `CANCELLED`, `cleanup.confirmed=true`.
+  - `hope report <sid> --format json|text` and `sessions list` rendered the
+    session, events, logs and final states.
+  - `rn-expo-flavored`: without `--flavor` exit 3 with `HOPE_UNSUPPORTED_PROJECT`;
+    with `--flavor free` exit 0, `SUCCEEDED`, artifact
+    `android/app/build/outputs/apk/free/release/app-free-release.apk`.
+  - Coordinator log showed the configured policy worker; after SIGTERM the
+    coordinator exited 0 and its worker process exited.
+- CLI against a mock Unix socket coordinator (earlier pass): build success exit
+  0, build failure exit 4, verification failure exit 5, Ctrl-C cancellation exit
+  6, malformed coordinator response exit 7; `doctor`, `sessions pause`, `report
+  --format text`, `governor snapshot` all produced expected JSON/text.
+
+## Limits and notes
+
+- The Rust coordinator now runs the Blood policy worker over framed stdio and
+  executes builds through adapters/verifiers; this pass verified
+  `policy.engine = "blood-policy"` with proposals admitted to `SUCCEEDED`.
+- The CLI connects to an existing coordinator; it does not start one.
+- Proposal batches share one snapshot generation; the coordinator applies
+  proposals sequentially and re-plans, so a batch with multiple fitting jobs may
+  see later proposals rejected as stale by the governor (expected protocol
+  behavior; no state corruption).
+- Planner constants and priority weights are provisional heuristics, not
+  benchmarked measurements.
+- Verification-failure classification (exit 5) is based on session status
+  events as documented above until the Rust report schema adds an explicit
+  verification error code.
+- Blood 0.0.23 has no `read_exact`; exact reads are bounded loops. Persistent
+  framed loops were verified for sequential requests; concurrent clients are the
+  coordinator's responsibility.
+- `governor set` and `hope top`/`benchmark` are intentionally unsupported rather
+  than simulated.
