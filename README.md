@@ -101,6 +101,7 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_full.sh          # real coordinator + real Blood policy worker + Blood CLI
 ./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
 ./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
+./tests/e2e_top.sh           # hope top PTY/headless dashboard checks with fake toolchain
 ```
 
 Run the coordinator and drive it with the client helper:
@@ -153,6 +154,7 @@ hope benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|
                [--workload single-warm-rn|two-warm-rn] [--repetitions N] \
                [--seed N] [--cache-mode warm|cold] [--artifact apk|aab] \
                [--out DIR] [--dry-run]
+hope top [--refresh-ms N] [--once] [--no-color]
 ```
 
 `hope doctor` connects, calls `hello`, `governor.snapshot` and `toolchain.report`;
@@ -174,8 +176,15 @@ original session spec values remain in reports/receipts.
 `hope benchmark` invokes the reproducible harness in `benchmarks/harness.py`
 (see [`benchmarks/README.md`](benchmarks/README.md)); `--dry-run` prints the
 plan without toolchain access, and build/artifact failures return exit 4.
-`hope top` is intentionally unsupported (P1) and exits 2 rather than
-fabricate results. Secret-looking flags (password, token, keystore,
+`hope top` launches the optional interactive terminal dashboard (`hope-top`,
+built by the Rust workspace; found via `HOPE_TOP_BIN`, `core/rust/target/debug/
+hope-top`, or `PATH`). It polls coordinator state at a bounded interval, shows
+active sessions with pressure/queue reason/memory/elapsed/artifact result,
+supports up/down or j/k selection, `c` then `y/n` confirmation before
+`session.cancel`, `r` refresh, `q` quiet; `--once` or a non-TTY stdin prints one
+plain snapshot. `NO_COLOR`/`--no-color` disables ANSI color; unknown metrics
+show `N/A`; cancellation is never sent without confirmation. Secret-looking
+flags (password, token, keystore,
 signing keys, etc.) are rejected before dispatch with exit 2; signing secrets
 are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
 3 environment/connect failure or unsupported project/toolchain, 4 build
@@ -266,8 +275,8 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   H02 (B0-B4, two-warm-rn/single-warm-rn, raw JSONL + summary); measured H13
   results and the H14 private alpha are not published yet. Disk I/O and energy
   are reported as null until a probe supplies them.
-- **Not implemented yet:** `hope top` (TUI), Linux/procfs telemetry, Windows
-  support, H16 cache wiring into builds, and the H13/H14 release gates.
+- **Not implemented yet:** Linux/procfs telemetry, Windows support, H16 cache
+  wiring into builds, and the H13/H14 release gates.
 
 ## Contributing workflow
 

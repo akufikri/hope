@@ -192,12 +192,25 @@ test "sessions report and governor commands parse" {
     assert parse_err(args(["governor", "set", "extra"])).contains("unexpected argument")
     assert parse_err(args(["governor", "set", "--max-memory", "1GiB", "--token", "x"])).contains("secrets are not accepted")
     match parse_args(args(["top"]))?.command {
-        .Unsupported { name, reason } => {
-            assert name == "top"
-            assert reason.contains("not implemented")
+        .Top { args } => {
+            assert args.refresh_ms == 1000
+            assert !args.once
+            assert !args.no_color
         },
         _ => assert false,
     }
+    match parse_args(args(["top", "--refresh-ms=250", "--once", "--no-color"]))?.command {
+        .Top { args } => {
+            assert args.refresh_ms == 250
+            assert args.once
+            assert args.no_color
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["top", "--refresh-ms", "50"])).contains("100..=10000")
+    assert parse_err(args(["top", "--refresh-ms", "abc"])).contains("--refresh-ms")
+    assert parse_err(args(["top", "--bogus"])).contains("unknown top option")
+    assert parse_err(args(["top", "extra"])).contains("unexpected argument")
     match parse_args(args(["benchmark"]))?.command {
         .Benchmark { args } => {
             assert args.baseline == "optimized-gradle"

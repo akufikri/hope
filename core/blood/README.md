@@ -228,8 +228,12 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
   codes through (2 usage, 3 environment, 4 build/artifact failure). `--dry-run`
   prints the benchmark plan without SDK/Gradle access. See
   `benchmarks/README.md`.
-- `top` (P1) returns a clear unsupported diagnostic and exits 2; no results are
-  fabricated.
+- `top [--refresh-ms N] [--once] [--no-color]` launches the Rust `hope-top`
+  binary with inherited stdio (lookup: `HOPE_TOP_BIN`, repo target builds,
+  `PATH`); it displays live coordinator state, supports keyboard navigation and
+  confirmed cancellation, and prints one plain snapshot on `--once`/non-TTY.
+  Exit codes follow the child (2 usage, 3 connect/environment, 7 coordinator);
+  TUI failure never cancels or stops coordinator builds.
 - Secret-looking flags (containing password/passwd/secret/token/keystore/
   storepass/keypass/signing-key/api-key/private-key) are rejected before
   dispatch with exit 2. Signing secrets are never accepted as CLI arguments.
@@ -305,8 +309,9 @@ Output/exit contract:
 - Blood 0.0.23 has no `read_exact`; exact reads are bounded loops. Persistent
   framed loops were verified for sequential requests; concurrent clients are the
   coordinator's responsibility.
-- `hope top` is intentionally unsupported rather than simulated; `hope benchmark`
-  delegates to the repository harness (requires Python 3 and the harness path
-  from the repository root or `HOPE_BENCHMARK_HARNESS`).
+- `hope benchmark` delegates to the repository harness (requires Python 3 and
+  the harness path from the repository root or `HOPE_BENCHMARK_HARNESS`);
+  `hope top` requires the `hope-top` binary from the Rust workspace (or
+  `HOPE_TOP_BIN`/`PATH`).
 - `governor set` changes in-memory caps only; it does not persist across
   coordinator restarts (CLI flags/defaults apply again).

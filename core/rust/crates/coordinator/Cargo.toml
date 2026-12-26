@@ -11,6 +11,10 @@ path = "src/main.rs"
 name = "hope-client"
 path = "src/bin/hope-client.rs"
 
+[[bin]]
+name = "hope-top"
+path = "src/bin/hope-top.rs"
+
 [dependencies]
 hope-ipc = { path = "../ipc" }
 hope-telemetry = { path = "../telemetry" }
