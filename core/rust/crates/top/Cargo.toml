@@ -1,0 +1,14 @@
+[package]
+name = "hope-top"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hope-top"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+hope-ipc = { path = "../ipc" }
+libc.workspace = true
+opentui = "=0.9.19"

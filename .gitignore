@@ -8,3 +8,6 @@ core/blood/spike/target/
 fixtures/**/android/app/build/
 fixtures/**/.gradle/
 fixtures/**/build/
+
+# OpenTUI native library fetched by scripts/fetch-opentui.sh
+/vendor/opentui-native/

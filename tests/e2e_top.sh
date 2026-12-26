@@ -111,9 +111,167 @@ pass "hope top invalid usage exits 2 and connect failure exits 3"
 # PTY interactive test: navigation to QUEUED, confirmation prompt abort/cancel,
 # NO_COLOR, narrow resize, clean quit. Runs through the Blood CLI wrapper.
 python3 - "$ROOT" "$HOME_TUI" "$SOCK" "$RUN_SID" "$QUEUE_SID" "$TMP" <<'PY'
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+import codecs, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 root, home, sock, run_sid, queue_sid, tmp = sys.argv[1:]
 cli = os.path.join(root, "core/blood/cli/hope")
+
+class Screen:
+    """Tiny VT parser for OpenTUI's diffed output in a PTY (no pyte dependency)."""
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.row = self.col = 0
+        self.saved = (0, 0)
+        self.state = "normal"
+        self.csi = bytearray()
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def clear(self):
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+
+    def scroll(self):
+        self.grid.pop(0)
+        self.grid.append([" "] * self.cols)
+
+    def put(self, ch):
+        if self.col >= self.cols:
+            self.col = 0
+            self.row += 1
+        if self.row >= self.rows:
+            self.scroll()
+            self.row = self.rows - 1
+        self.grid[self.row][self.col] = ch
+        self.col += 1
+
+    def text(self):
+        return "\n".join("".join(row).rstrip() for row in self.grid)
+
+    def feed(self, data):
+        for b in data:
+            self.byte(b)
+
+    def byte(self, b):
+        if self.state == "normal":
+            if b == 0x1b:
+                self.state = "esc"
+            elif b < 0x20 or b == 0x7f:
+                if b == 0x0d:
+                    self.col = 0
+                elif b == 0x0a:
+                    self.row += 1
+                    if self.row >= self.rows:
+                        self.scroll()
+                        self.row = self.rows - 1
+                elif b == 0x08:
+                    self.col = max(0, self.col - 1)
+                elif b == 0x09:
+                    self.col = min(self.cols - 1, (self.col // 8 + 1) * 8)
+            else:
+                ch = self.decoder.decode(bytes([b]))
+                for c in ch:
+                    self.put(c)
+        elif self.state == "esc":
+            if b == ord("["):
+                self.state = "csi"
+                self.csi.clear()
+            elif b == ord("]"):
+                self.state = "osc"
+            elif b in (ord("P"), ord("_"), ord("^"), ord("X")):
+                self.state = "string"
+            elif b == ord("7"):
+                self.saved = (self.row, self.col)
+                self.state = "normal"
+            elif b == ord("8"):
+                self.row, self.col = self.saved
+                self.state = "normal"
+            elif b == ord("c"):
+                self.clear()
+                self.row = self.col = 0
+                self.state = "normal"
+            elif b in (ord("("), ord(")")):
+                self.state = "charset"
+            else:
+                self.state = "normal"
+        elif self.state == "charset":
+            self.state = "normal"
+        elif self.state == "osc":
+            if b == 0x07:
+                self.state = "normal"
+            elif b == 0x1b:
+                self.state = "osc_esc"
+        elif self.state == "osc_esc":
+            self.state = "normal" if b == ord("\\") else "osc"
+        elif self.state == "string":
+            if b == 0x1b:
+                self.state = "string_esc"
+        elif self.state == "string_esc":
+            self.state = "normal" if b == ord("\\") else "string"
+        elif self.state == "csi":
+            self.csi.append(b)
+            if 0x40 <= b <= 0x7e:
+                self.csi_dispatch(self.csi[:-1].decode("ascii", "ignore"), chr(b))
+                self.state = "normal"
+
+    def csi_dispatch(self, body, final):
+        private = body[:1] in "?>=!"
+        raw = body.lstrip("?>=!")
+        params = []
+        for part in raw.split(";"):
+            if part.isdigit():
+                params.append(int(part))
+            else:
+                params.append(None)
+        p0 = params[0] if params and params[0] is not None else None
+        p1 = params[1] if len(params) > 1 and params[1] is not None else None
+        if final in ("H", "f"):
+            self.row = max(0, min(self.rows - 1, (p0 or 1) - 1))
+            self.col = max(0, min(self.cols - 1, (p1 or 1) - 1))
+        elif final == "G":
+            self.col = max(0, min(self.cols - 1, (p0 or 1) - 1))
+        elif final == "d":
+            self.row = max(0, min(self.rows - 1, (p0 or 1) - 1))
+        elif final == "A":
+            self.row = max(0, self.row - (p0 or 1))
+        elif final == "B":
+            self.row = min(self.rows - 1, self.row + (p0 or 1))
+        elif final == "C":
+            self.col = min(self.cols - 1, self.col + (p0 or 1))
+        elif final == "D":
+            self.col = max(0, self.col - (p0 or 1))
+        elif final == "J":
+            mode = p0 or 0
+            if mode in (2, 3):
+                self.clear()
+            elif mode == 0:
+                for c in range(self.col, self.cols):
+                    self.grid[self.row][c] = " "
+                for r in range(self.row + 1, self.rows):
+                    self.grid[r] = [" "] * self.cols
+            elif mode == 1:
+                for r in range(0, self.row):
+                    self.grid[r] = [" "] * self.cols
+                for c in range(0, self.col + 1):
+                    self.grid[self.row][c] = " "
+        elif final == "K":
+            mode = p0 or 0
+            if mode == 0:
+                for c in range(self.col, self.cols):
+                    self.grid[self.row][c] = " "
+            elif mode == 1:
+                for c in range(0, self.col + 1):
+                    self.grid[self.row][c] = " "
+            else:
+                self.grid[self.row] = [" "] * self.cols
+        elif final == "X":
+            for c in range(self.col, min(self.cols, self.col + (p0 or 1))):
+                self.grid[self.row][c] = " "
+        elif final == "s":
+            self.saved = (self.row, self.col)
+        elif final == "u":
+            self.row, self.col = self.saved
+        elif final in ("h", "l") and p0 == 1049 and final == "h":
+            self.clear()
+            self.row = self.col = 0
 
 def spawn(cols, rows, color=False, home_arg=home):
     master, slave = pty.openpty()
@@ -126,45 +284,50 @@ def spawn(cols, rows, color=False, home_arg=home):
         stdin=slave, stdout=slave, stderr=slave, cwd=root, env=env, close_fds=True,
     )
     os.close(slave)
-    return p, master
+    return p, master, Screen(cols, rows)
 
-def drain(master, timeout=1.5):
-    out = bytearray()
+def pump(master, screen, timeout=0.2):
     end = time.time() + timeout
     while time.time() < end:
-        r, _, _ = select.select([master], [], [], 0.1)
+        r, _, _ = select.select([master], [], [], 0.05)
         if not r:
             continue
         try:
-            chunk = os.read(master, 4096)
+            chunk = os.read(master, 65536)
         except OSError:
             break
         if not chunk:
             break
-        out.extend(chunk)
-    return out.decode("utf-8", "replace")
+        screen.feed(chunk)
 
-def wait_for(master, needle, timeout=5.0):
-    buf = ""
+def wait_for(master, screen, needle, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end:
-        buf += drain(master, 0.2)
-        if needle in buf:
-            return buf
-    raise AssertionError("timeout waiting for %r; got %r" % (needle, buf[-1000:]))
+        pump(master, screen, 0.15)
+        if needle in screen.text():
+            return
+    raise AssertionError("timeout waiting for %r; screen:\n%s" % (needle, screen.text()))
 
 # 1) Interactive navigation + cancel prompt abort + NO_COLOR/narrow terminal.
-p, master = spawn(60, 24, color=False)
+p, master, screen = spawn(60, 24, color=False)
 try:
-    wait_for(master, "Hope top")
-    wait_for(master, "RUNNING")
-    wait_for(master, "QUEUED")
+    wait_for(master, screen, "Hope top")
+    wait_for(master, screen, "RUNNING")
+    wait_for(master, screen, "QUEUED")
+    os.write(master, b"3")
+    wait_for(master, screen, "Admission & pressure")
+    os.write(master, b"5")
+    wait_for(master, screen, "Verified-artifact cache")
+    os.write(master, b"8")
+    wait_for(master, screen, "RUNTIME GOVERNOR POLICY")
+    os.write(master, b"1")
+    pump(master, screen, 0.2)
     os.write(master, b"j")
-    wait_for(master, "queue reason: waiting for budget/queue")
+    wait_for(master, screen, "queue reason: waiting for budget/queue")
     os.write(master, b"c")
-    wait_for(master, "Cancel session")
+    wait_for(master, screen, "Cancel session")
     os.write(master, b"n")
-    wait_for(master, "cancel aborted")
+    wait_for(master, screen, "cancel aborted")
     os.write(master, b"q")
     p.wait(timeout=5)
     assert p.returncode == 0, p.returncode
@@ -174,15 +337,14 @@ finally:
     os.close(master)
 
 # 2) Confirmed cancel of a session from the TUI (selected RUNNING by default).
-# Re-select the RUNNING row with 'k' because ordering is active then terminal.
-p, master = spawn(100, 30, color=True)
+p, master, screen = spawn(100, 30, color=True)
 try:
-    wait_for(master, "Hope top")
-    wait_for(master, "RUNNING")
+    wait_for(master, screen, "Hope top")
+    wait_for(master, screen, "RUNNING")
     os.write(master, b"c")
-    wait_for(master, "Cancel session")
+    wait_for(master, screen, "Cancel session")
     os.write(master, b"y")
-    wait_for(master, "cancel requested")
+    wait_for(master, screen, "cancel requested")
     os.write(master, b"q")
     p.wait(timeout=5)
     assert p.returncode == 0, p.returncode

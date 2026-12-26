@@ -232,12 +232,14 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
   JSON; the cache is enabled only when the coordinator starts with
   `--cache-max-mb N > 0` (default disabled) and stores verified artifact bytes
   keyed by declared inputs without bypassing Gradle.
-- `top [--refresh-ms N] [--once] [--no-color]` launches the Rust `hope-top`
-  binary with inherited stdio (lookup: `HOPE_TOP_BIN`, repo target builds,
-  `PATH`); it displays live coordinator state, supports keyboard navigation and
-  confirmed cancellation, and prints one plain snapshot on `--once`/non-TTY.
-  Exit codes follow the child (2 usage, 3 connect/environment, 7 coordinator);
-  TUI failure never cancels or stops coordinator builds.
+- `top [--refresh-ms N] [--once] [--no-color]` launches the Rust OpenTUI
+  `hope-top` binary with inherited stdio (lookup: `HOPE_TOP_BIN`, repo target
+  builds, `PATH`); it displays live coordinator state across 1-8 panels (see
+  `core/rust/crates/top/README.md`), supports keyboard navigation and confirmed
+  cancellation/cache clear, and prints one plain snapshot on `--once`/non-TTY.
+  Build `hope-top` after running `./scripts/fetch-opentui.sh` once. Exit codes
+  follow the child (2 usage, 3 connect/environment, 7 coordinator); TUI failure
+  never cancels or stops coordinator builds.
 - Secret-looking flags (containing password/passwd/secret/token/keystore/
   storepass/keypass/signing-key/api-key/private-key) are rejected before
   dispatch with exit 2. Signing secrets are never accepted as CLI arguments.

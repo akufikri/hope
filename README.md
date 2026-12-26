@@ -63,7 +63,9 @@ Blood policy worker  (hope_policy: pure scheduler proposals)
 - **Rust core (`core/rust`)**: authoritative owner of reservations, processes,
   state, and the Unix socket. Crates: `hope-ipc`, `hope-telemetry`,
   `hope-process`, `hope-governor`, `hope-state`, `hope-adapters`,
-  `hope-artifact`, `hope-cache`, `hope-coordinator` (plus `hope-client` and `hope-top`).
+  `hope-artifact`, `hope-cache`, `hope-coordinator` (plus `hope-client` and
+  `hope-top`, an OpenTUI 0.9.19 dashboard crate linked against the native
+  OpenTUI library).
 - **Blood core (`core/blood`)**: pure demand planner (`hope_planner`), pure
   admission scheduler (`hope_scheduler`), framed stdio policy worker
   (`hope-policy`), and the `hope` CLI (`hope`).
@@ -76,9 +78,11 @@ Blood policy worker  (hope_policy: pure scheduler proposals)
 
 ## Quick start
 
-Rust workspace:
+Rust workspace (fetch the OpenTUI 0.9.19 native library once first; it is
+SHA-256 pinned by the script and extracted to git-ignored `vendor/opentui-native`):
 
 ```bash
+./scripts/fetch-opentui.sh
 cd core/rust
 cargo build
 cargo test
@@ -101,7 +105,7 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_full.sh          # real coordinator + real Blood policy worker + Blood CLI
 ./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
 ./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
-./tests/e2e_top.sh           # hope top PTY/headless dashboard checks with fake toolchain
+./tests/e2e_top.sh           # OpenTUI hope top PTY/headless dashboard checks with fake toolchain
 ./tests/e2e_cache.sh         # verified-artifact cache hit/miss/tamper/clear checks
 ```
 
@@ -119,8 +123,12 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
 
 ## Requirements
 
-- macOS arm64 (primary verified environment)
+- macOS arm64 (verified environment) or Linux x86_64 (verified in CI; see
+  `.github/workflows/linux-ci.yml`)
 - Rust stable toolchain with `cargo` (built with `rustc 1.100.1` / `cargo 1.100.1`)
+- OpenTUI 0.9.19 native library via `./scripts/fetch-opentui.sh` (macOS arm64
+  and Linux x86_64 archives from the pinned `anomalyco/opentui` v0.9.19 release;
+  `cargo` crate `opentui = 0.9.19`; native files are git-ignored)
 - Blood compiler `0.0.23` on `PATH` for `core/blood` and `tests/e2e_full.sh`
 - Python 3 for the fake policy workers and fixture checks in the e2e harnesses
 - `jq` and `unzip` for the e2e harnesses
@@ -184,13 +192,22 @@ original session spec values remain in reports/receipts.
 (see [`benchmarks/README.md`](benchmarks/README.md)); `--dry-run` prints the
 plan without toolchain access, and build/artifact failures return exit 4.
 `hope top` launches the optional interactive terminal dashboard (`hope-top`,
-built by the Rust workspace; found via `HOPE_TOP_BIN`, `core/rust/target/debug/
-hope-top`, or `PATH`). It polls coordinator state at a bounded interval, shows
-active sessions with pressure/queue reason/memory/elapsed/artifact result,
-supports up/down or j/k selection, `c` then `y/n` confirmation before
-`session.cancel`, `r` refresh, `q` quiet; `--once` or a non-TTY stdin prints one
-plain snapshot. `NO_COLOR`/`--no-color` disables ANSI color; unknown metrics
-show `N/A`; cancellation is never sent without confirmation. Secret-looking
+built by the Rust workspace with OpenTUI 0.9.19; found via `HOPE_TOP_BIN`,
+`core/rust/target/debug/hope-top`, or `PATH`). The dashboard follows the
+supplied Hope TUI dark/light token set (square 1-cell panels, mint accent,
+JetBrains Mono-compatible terminal typography) and uses real coordinator IPC
+data only: Overview, Sessions, Scheduler, Resources, Cache, Logs, Benchmark and
+Settings panels. It shows pressure, sessions, reserved/observed memory, queue
+reasons, artifact verification, events and build-log tails, cache stats,
+telemetry/unknown fields, and runtime governor settings. Keys: `1`–`8`/Tab
+switch panels, up/down or j/k select, Enter inspect, `c` then `y/n` confirm
+`session.cancel`, `p` pause, `s` resume, `x` then `y/n` clear unleased cache
+entries, `r` refresh, `t` light/dark theme, `q` quit. `--once` or a non-TTY
+stdin prints one plain snapshot with no ANSI codes. `NO_COLOR`/`--no-color`
+disables color (monochrome fallbacks, text labels always carry state); unknown
+metrics show `N/A`; cancel and cache-clear are never sent without confirmation;
+the Benchmark tab does not fabricate samples and points at the H02/H13
+harness. Secret-looking
 flags (password, token, keystore,
 signing keys, etc.) are rejected before dispatch with exit 2; signing secrets
 are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
@@ -201,14 +218,16 @@ failure, 5 verification failure, 6 cancellation, 7 coordinator/protocol error.
 
 ```text
 core/rust/          Rust workspace (IPC, telemetry, process, governor, state,
-                    adapters, artifact, cache, coordinator + hope-client)
+                    adapters, artifact, cache, coordinator + hope-client,
+                    and the standalone OpenTUI hope-top crate)
 core/blood/         Blood workspace (planner, scheduler, policy worker, CLI, spike)
 adapters/           Framework adapter contract and fixture notes
 protocol/           IPC v1 and policy-worker v1 protocol specifications
 fixtures/           Fake toolchain (SDK/JDK/flutter/apksigner/jarsigner), fake
                     RN/Expo/Flutter/Kotlin projects and fake policy workers
 benchmarks/         reproducible benchmark harness, probe and harness tests
-tests/              e2e_core/full/real_toolchain/benchmark end-to-end harnesses
+scripts/            fetch-opentui.sh (pinned OpenTUI native library downloader)
+tests/              e2e_core/full/real_toolchain/benchmark/top/cache end-to-end harnesses
 docs/               Local design documents (ignored by git in this repo state)
 ```
 
@@ -216,15 +235,21 @@ docs/               Local design documents (ignored by git in this repo state)
 
 Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
-- `cd core/rust && cargo build && cargo test`: 151 Rust tests pass.
-- `cd core/blood && blood check && blood test --engine native`: 39/39 Blood
+- `./scripts/fetch-opentui.sh && cd core/rust && cargo build && cargo test`:
+  166 Rust tests pass (includes OpenTUI `hope-top` unit + headless render tests).
+- `cd core/blood && blood check && blood test --engine native`: 40/40 Blood
   tests pass.
-- `./tests/e2e_core.sh`: 12 PASS (real coordinator binary over Unix socket IPC,
+- `./tests/e2e_core.sh`: 13 PASS (real coordinator binary over Unix socket IPC,
   fake Gradle/SDK/JDK fixtures, fake policy workers).
-- `./tests/e2e_full.sh`: 23 PASS (real coordinator + real Blood policy worker +
+- `./tests/e2e_full.sh`: 25 PASS (real coordinator + real Blood policy worker +
   real Blood CLI; covers doctor, RN/Expo/Flutter/Kotlin APK/AAB builds, flavors,
   failure and verification exit codes, cancellation, sessions/control,
   concurrent admission under capacity pressure, and crash/restart recovery).
+- `./tests/e2e_top.sh`: 5 PASS (OpenTUI dashboard PTY/headless: `--once` plain
+  snapshot, non-TTY, tabs, queue reason, cancel y/n confirm, narrow 60x24,
+  NO_COLOR; VT parser handles diffed OpenTUI frames).
+- `./tests/e2e_cache.sh`: 7 PASS (verified-artifact cache miss/hit/key
+  invalidation/tamper recovery/clear/disabled/default stats).
 - `./tests/e2e_real_toolchain.sh`: 7 PASS on macOS arm64 with real Android SDK
   36/build-tools 36.0.0, JDK 17, Gradle 8.14, AGP 8.12.0, Kotlin 2.2.21; covers
   real Kotlin Android APK/AAB, RN/Expo-style Android APK/AAB, real Gradle
@@ -258,8 +283,8 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
 - **Platforms:** telemetry is implemented and verified on macOS and Linux
   (Linux `/proc/meminfo`, `/proc/loadavg`, `/proc/pressure/*` PSI, `statvfs` +
   `/proc/mounts`); Windows remains an honest all-unknown stub. Linux CI runs the
-  Rust workspace tests, Blood tests/check and e2e core/full/cache scripts; see
-  `.github/workflows/linux-ci.yml`. Linux pressure uses explicit PSI `some
+  Rust workspace tests, Blood tests/check and e2e core/full/cache/top scripts;
+  see `.github/workflows/linux-ci.yml`. Linux pressure uses explicit PSI `some
   avg10` thresholds (<15 normal, 15..<40 warning, >=40 critical); missing PSI
   stays unknown, and fields with no Linux equivalent stay null in
   `unknown_fields`.
@@ -270,6 +295,10 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   spec inputs invalidate keys, tampered objects fail closed and are repaired,
   leases block eviction, and eviction only runs at Normal pressure. See
   [`core/rust/crates/cache/README.md`](core/rust/crates/cache/README.md).
+- **TUI dependency:** `hope-top` links OpenTUI 0.9.19 native library; run
+  `./scripts/fetch-opentui.sh` once per checkout (macOS arm64 / Linux x86_64).
+  Benchmark tab is informational because no live benchmark IPC exists yet.
+  See [`core/rust/crates/top/README.md`](core/rust/crates/top/README.md).
 - **Governor:** no automatic cancellation at Critical pressure (admission
   closes and reports maintenance deferred); disk admission is re-checked at
   reservation time, not a durable reservation.

@@ -17,7 +17,7 @@ jobs:
       - name: Install system tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq python3 curl ca-certificates
+          sudo apt-get install -y jq python3 curl ca-certificates unzip
       - name: Install Blood 0.0.23
         run: |
           set -euo pipefail
@@ -36,12 +36,14 @@ jobs:
           blood toolchain default 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
-      - name: Rust workspace tests (Linux procfs/PSI, process, state, IPC)
+      - name: Fetch OpenTUI 0.9.19 native library
+        run: ./scripts/fetch-opentui.sh
+      - name: Rust workspace tests (Linux procfs/PSI, process, state, IPC, OpenTUI top)
         run: cargo test --manifest-path core/rust/Cargo.toml --workspace
       - name: Blood compiler check and tests
         run: |
           set -euo pipefail
-          export PATH="$HOME/.blood-bin:$PATH"
+          export PATH="$HOME/.blood/bin:$PATH"
           cd core/blood
           blood check
           blood test
@@ -51,3 +53,5 @@ jobs:
         run: /bin/bash tests/e2e_full.sh
       - name: Linux e2e cache
         run: /bin/bash tests/e2e_cache.sh
+      - name: Linux e2e top (OpenTUI PTY/headless)
+        run: /bin/bash tests/e2e_top.sh
