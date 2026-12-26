@@ -1134,3 +1134,149 @@ fn idle_expiry_requires_no_active_sessions_and_respects_activity() {
     assert!(!t.core.idle_expired(after_cancel + 10_400, 500));
     assert!(t.core.idle_expired(after_cancel + 10_500, 500));
 }
+
+#[test]
+fn governor_set_reconfigures_capacity_preserves_reservations_and_rejects_unsafe_changes() {
+    let t = make_core();
+    let ws_a = t.workspace("gset-a");
+    let ws_b = t.workspace("gset-b");
+    let s1 = session_id_of(&t.submit("gset-submit-1", &ws_a));
+    let s2 = session_id_of(&t.submit("gset-submit-2", &ws_b));
+    let gen0 = t.governor.snapshot().generation;
+    apply_proposal(&t, "gset-cand-1", &s1, 200_000, 2, Some(gen0)).unwrap();
+    let gen1 = t.governor.snapshot().generation;
+    let seq_before = t.journal.latest_event_seq().unwrap();
+
+    // Explicit update: lower memory cap, cap CPU to 2, keep active reservation.
+    let out = t
+        .call(
+            "gset-1",
+            "governor.set",
+            json!({
+                "max_memory_bytes": 800_000,
+                "cpu_cap_units": 2,
+                "safety_reserve_bytes": 0,
+                "disk_reserve_bytes": 1_000
+            }),
+        )
+        .unwrap();
+    assert_eq!(out["changed"], true);
+    assert_eq!(out["governor"]["capacity"]["memory_bytes"], 800_000);
+    assert_eq!(out["governor"]["capacity"]["memory_cap_bytes"], 800_000);
+    assert_eq!(out["governor"]["capacity"]["cpu_units"], 2);
+    assert_eq!(out["governor"]["reserved_memory_bytes"], 200_000);
+    assert_eq!(out["governor"]["reserved_cpu_units"], 2);
+    assert_eq!(out["governor"]["available_memory_bytes"], 600_000);
+    assert_eq!(out["governor"]["available_cpu_units"], 0);
+    assert_eq!(out["governor"]["generation"], gen1 + 1);
+    assert_eq!(out["policy"]["engine"], "rust-fallback");
+    assert_eq!(out["policy"]["healthy"], true);
+    assert_eq!(
+        t.journal
+            .active_reservation_for_session(&s1)
+            .unwrap()
+            .unwrap()
+            .memory_bytes,
+        200_000
+    );
+    let events = t
+        .journal
+        .events_after(seq_before, None, 100)
+        .unwrap()
+        .events;
+    let changed_event = events
+        .iter()
+        .find(|e| e.kind == "governor.policy_changed")
+        .expect("governor.policy_changed event");
+    assert_eq!(changed_event.session_id, None);
+    assert_eq!(changed_event.payload["changed"], true);
+    assert_eq!(changed_event.payload["memory_capacity_bytes"], 800_000);
+    assert_eq!(changed_event.payload["reserved_memory_bytes"], 200_000);
+    assert_eq!(changed_event.payload["generation"], gen1 + 1);
+
+    // No-op set reports changed=false and does not bump generation.
+    let noop = t
+        .call(
+            "gset-2",
+            "governor.set",
+            json!({"max_memory_bytes": 800_000, "cpu_cap_units": 2}),
+        )
+        .unwrap();
+    assert_eq!(noop["changed"], false);
+    assert_eq!(noop["governor"]["generation"], gen1 + 1);
+    assert_eq!(
+        t.journal
+            .events_after(seq_before + 1, None, 100)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.kind == "governor.policy_changed")
+            .count(),
+        0,
+        "no-op governor.set must not emit governor.policy_changed"
+    );
+
+    // New proposal using the pre-update generation is stale and has current data.
+    let stale = apply_proposal(&t, "gset-cand-2", &s2, 10_000, 0, Some(gen1)).unwrap_err();
+    assert_eq!(stale.code, codes::STALE_SNAPSHOT);
+    assert_eq!(stale.data.unwrap()["current"], gen1 + 1);
+
+    // New admissions use the updated capacity: over-budget proposals are
+    // rejected, while a fitting candidate is admitted using the new generation.
+    let updated_gen = gen1 + 1;
+    let over = apply_proposal(&t, "gset-cand-over", &s2, 700_000, 1, Some(updated_gen))
+        .unwrap_err();
+    assert_eq!(over.code, codes::BUDGET_INSUFFICIENT);
+    assert_eq!(t.governor.snapshot().reserved_memory_bytes, 200_000);
+    let admitted = apply_proposal(&t, "gset-cand-fit", &s2, 100_000, 0, Some(updated_gen))
+        .unwrap();
+    assert_eq!(admitted["session"]["state"], "RESERVED");
+    assert_eq!(admitted["reservation"]["memory_bytes"], 100_000);
+    assert_eq!(admitted["governor"]["capacity"]["memory_bytes"], 800_000);
+    assert_eq!(admitted["governor"]["reserved_memory_bytes"], 300_000);
+    assert_eq!(admitted["governor"]["available_memory_bytes"], 500_000);
+    let gen_after_admit = admitted["governor"]["generation"].as_u64().unwrap();
+
+    // Lowering capacity below active reservations is rejected without state change.
+    let seq_before_reject = t.journal.latest_event_seq().unwrap();
+    let err = t
+        .call(
+            "gset-3",
+            "governor.set",
+            json!({"max_memory_bytes": 250_000}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, codes::REQUEST_INVALID);
+    assert!(err.message.contains("revoke active reservations"), "{}", err.message);
+    let after = t.governor.snapshot();
+    assert_eq!(after.generation, gen_after_admit);
+    assert_eq!(after.capacity.memory_bytes, Some(800_000));
+    assert_eq!(after.reserved_memory_bytes, 300_000);
+    assert_eq!(t.journal.latest_event_seq().unwrap(), seq_before_reject);
+
+    // CPU cap below reserved CPU is rejected without changing policy.
+    let err = t
+        .call("gset-4", "governor.set", json!({"cpu_cap_units": 1}))
+        .unwrap_err();
+    assert_eq!(err.code, codes::REQUEST_INVALID);
+    assert_eq!(t.governor.snapshot().capacity.cpu_units, Some(2));
+
+    // Parameter validation: empty, wrong types, out of range.
+    for (id, params) in [
+        ("gset-5", json!({})),
+        ("gset-6", json!({"max_memory_bytes": "4GiB"})),
+        ("gset-7", json!({"max_memory_bytes": -1})),
+        ("gset-8", json!({"cpu_cap_units": 4_294_967_296u64})),
+        ("gset-9", json!({"cpu_cap_units": 0})),
+        ("gset-10", json!({"safety_reserve_bytes": null, "disk_reserve_bytes": null})),
+        ("gset-11", json!({"max_memory_bytes": 800_000, "bogus": 1})),
+    ] {
+        let err = t.call(id, "governor.set", params).unwrap_err();
+        assert_eq!(err.code, codes::REQUEST_INVALID, "case {id}");
+    }
+    let final_snap = t.governor.snapshot();
+    assert_eq!(final_snap.capacity.memory_bytes, Some(800_000));
+    assert_eq!(final_snap.capacity.cpu_units, Some(2));
+    assert_eq!(final_snap.reserved_memory_bytes, 300_000);
+    assert_eq!(final_snap.reserved_cpu_units, 2);
+}

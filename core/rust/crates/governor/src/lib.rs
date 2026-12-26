@@ -136,6 +136,55 @@ impl Default for GovernorConfig {
     }
 }
 
+/// Explicit runtime policy update (`governor.set`). Omitted fields stay
+/// unchanged. Active reservations are never revoked: updates that would make
+/// capacity smaller than the currently reserved memory/CPU are rejected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernorPolicyUpdate {
+    #[serde(default)]
+    pub memory_cap_bytes: Option<u64>,
+    #[serde(default)]
+    pub cpu_cap_units: Option<u32>,
+    #[serde(default)]
+    pub safety_reserve_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_reserve_bytes: Option<u64>,
+}
+
+impl GovernorPolicyUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.memory_cap_bytes.is_none()
+            && self.cpu_cap_units.is_none()
+            && self.safety_reserve_bytes.is_none()
+            && self.disk_reserve_bytes.is_none()
+    }
+
+    fn validate(&self) -> Result<(), GovernorError> {
+        if self.is_empty() {
+            return Err(GovernorError::InvalidDemand(
+                "at least one governor policy limit is required".to_string(),
+            ));
+        }
+        if self.memory_cap_bytes == Some(0) {
+            return Err(GovernorError::InvalidDemand(
+                "memory_cap_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.cpu_cap_units == Some(0) {
+            return Err(GovernorError::InvalidDemand(
+                "cpu_cap_units must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyUpdateOutcome {
+    pub snapshot: GovernorSnapshot,
+    pub changed: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapacityInputs {
     pub physical_memory_bytes: Option<u64>,
@@ -270,6 +319,12 @@ pub enum GovernorError {
     DiskInsufficient { requested: u64, available: u64 },
     UnknownReservation { id: String },
     AlreadyReleased { id: String },
+    ReservationsExceedCapacity {
+        reserved_memory_bytes: u64,
+        memory_capacity: Option<u64>,
+        reserved_cpu_units: u32,
+        cpu_capacity: Option<u32>,
+    },
 }
 
 impl GovernorError {
@@ -291,6 +346,7 @@ impl GovernorError {
             GovernorError::DiskUnknown => "HOPE_CAPACITY_UNKNOWN",
             GovernorError::UnknownReservation { .. } => "HOPE_INVALID_STATE",
             GovernorError::AlreadyReleased { .. } => "HOPE_INVALID_STATE",
+            GovernorError::ReservationsExceedCapacity { .. } => "HOPE_REQUEST_INVALID",
         }
     }
 }
@@ -348,6 +404,16 @@ impl fmt::Display for GovernorError {
             GovernorError::AlreadyReleased { id } => {
                 write!(f, "reservation {id} was already released")
             }
+            GovernorError::ReservationsExceedCapacity {
+                reserved_memory_bytes,
+                memory_capacity,
+                reserved_cpu_units,
+                cpu_capacity,
+            } => write!(
+                f,
+                "policy update would revoke active reservations: reserved {reserved_memory_bytes} B of {:?} B capacity and {reserved_cpu_units} CPU of {:?} CPU capacity",
+                memory_capacity, cpu_capacity
+            ),
         }
     }
 }
@@ -405,6 +471,8 @@ struct ReservationEntry {
 }
 
 struct Inner {
+    config: GovernorConfig,
+    inputs: CapacityInputs,
     generation: u64,
     capacity: Capacity,
     disk_available_bytes: Option<u64>,
@@ -417,21 +485,22 @@ struct Inner {
 
 pub struct Governor {
     inner: Mutex<Inner>,
-    config: GovernorConfig,
 }
 
 impl Governor {
     /// Derives capacity from configuration plus detected capability inputs.
     pub fn new(config: GovernorConfig, inputs: CapacityInputs) -> Governor {
         let capacity = Capacity::compute(&config, &inputs);
-        let disk_capacity_bytes = inputs
-            .disk_available_bytes
+        let disk_available_bytes = inputs.disk_available_bytes;
+        let disk_capacity_bytes = disk_available_bytes
             .map(|a| a.saturating_sub(config.disk_reserve_bytes));
         Governor {
             inner: Mutex::new(Inner {
+                config,
+                inputs,
                 generation: 0,
                 capacity,
-                disk_available_bytes: inputs.disk_available_bytes,
+                disk_available_bytes,
                 disk_capacity_bytes,
                 reservations: BTreeMap::new(),
                 active_by_job: HashMap::new(),
@@ -444,18 +513,21 @@ impl Governor {
                     prev_swap_used: None,
                 },
             }),
-            config,
         }
     }
 
-    pub fn config(&self) -> &GovernorConfig {
-        &self.config
+    pub fn config(&self) -> GovernorConfig {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone()
     }
 
-    fn heavy(&self, capacity: &Capacity, memory_bytes: u64, cpu_units: u32) -> bool {
+    fn heavy(config: &GovernorConfig, capacity: &Capacity, memory_bytes: u64, cpu_units: u32) -> bool {
         let memory_heavy = match capacity.memory_bytes {
             Some(cap) => {
-                let percent = self.config.heavy_memory_percent.clamp(1, 100) as u128;
+                let percent = config.heavy_memory_percent.clamp(1, 100) as u128;
                 if cap == 0 {
                     memory_bytes > 0
                 } else {
@@ -487,6 +559,10 @@ impl Governor {
 
     pub fn snapshot(&self) -> GovernorSnapshot {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::snapshot_locked(&inner)
+    }
+
+    fn snapshot_locked(inner: &Inner) -> GovernorSnapshot {
         let reserved_memory = inner
             .reservations
             .values()
@@ -517,7 +593,7 @@ impl Governor {
             generation: inner.generation,
             pressure: inner.pressure.state,
             admission: Self::summary(inner.pressure.state),
-            heavy_memory_percent: self.config.heavy_memory_percent,
+            heavy_memory_percent: inner.config.heavy_memory_percent,
             capacity: inner.capacity.clone(),
             reserved_memory_bytes: reserved_memory,
             reserved_cpu_units: reserved_cpu,
@@ -561,7 +637,7 @@ impl Governor {
             });
         }
         let state = inner.pressure.state;
-        let heavy = self.heavy(&inner.capacity, job.memory_bytes, job.cpu_units);
+        let heavy = Self::heavy(&inner.config, &inner.capacity, job.memory_bytes, job.cpu_units);
         if state == PressureState::Critical {
             return Err(GovernorError::PressureClosed { state });
         }
@@ -687,8 +763,8 @@ impl Governor {
 
     /// Feeds one pressure sample into the hysteresis state machine.
     pub fn observe(&self, sample: PressureSample) -> PressureUpdate {
-        let policy = &self.config.pressure;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let policy = inner.config.pressure.clone();
 
         let os_level = sample.os_level.map(PressureState::from_memory_level);
         let available_memory = match (sample.available_bytes, sample.total_bytes) {
@@ -799,7 +875,7 @@ impl Governor {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.disk_available_bytes = available_bytes;
         inner.disk_capacity_bytes =
-            available_bytes.map(|a| a.saturating_sub(self.config.disk_reserve_bytes));
+            available_bytes.map(|a| a.saturating_sub(inner.config.disk_reserve_bytes));
     }
 
     pub fn pressure_state(&self) -> PressureState {
@@ -808,6 +884,77 @@ impl Governor {
             .unwrap_or_else(|e| e.into_inner())
             .pressure
             .state
+    }
+
+    /// Applies an explicit runtime policy update (`governor.set`). Active
+    /// reservations are preserved; a change that would lower capacity below
+    /// reserved memory/CPU is rejected without mutating state or generation.
+    pub fn apply_policy_update(
+        &self,
+        update: &GovernorPolicyUpdate,
+    ) -> Result<PolicyUpdateOutcome, GovernorError> {
+        update.validate()?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_config = inner.config.clone();
+        if let Some(cap) = update.memory_cap_bytes {
+            next_config.memory_cap_bytes = Some(cap);
+        }
+        if let Some(cpu) = update.cpu_cap_units {
+            next_config.cpu_cap_units = Some(cpu);
+        }
+        if let Some(reserve) = update.safety_reserve_bytes {
+            next_config.safety_reserve_bytes = reserve;
+        }
+        if let Some(reserve) = update.disk_reserve_bytes {
+            next_config.disk_reserve_bytes = reserve;
+        }
+        if next_config == inner.config {
+            return Ok(PolicyUpdateOutcome {
+                snapshot: Self::snapshot_locked(&inner),
+                changed: false,
+            });
+        }
+        let next_capacity = Capacity::compute(&next_config, &inner.inputs);
+        let reserved_memory = inner
+            .reservations
+            .values()
+            .filter(|e| e.active)
+            .map(|e| e.reservation.memory_bytes)
+            .fold(0u64, u64::saturating_add);
+        let reserved_cpu = inner
+            .reservations
+            .values()
+            .filter(|e| e.active)
+            .map(|e| e.reservation.cpu_units)
+            .fold(0u32, u32::saturating_add);
+        let memory_capacity = next_capacity.memory_bytes;
+        let cpu_capacity = next_capacity.cpu_units;
+        let memory_exceeded = match memory_capacity {
+            Some(cap) => reserved_memory > cap,
+            None => reserved_memory > 0,
+        };
+        let cpu_exceeded = match cpu_capacity {
+            Some(cap) => reserved_cpu > cap,
+            None => reserved_cpu > 0,
+        };
+        if memory_exceeded || cpu_exceeded {
+            return Err(GovernorError::ReservationsExceedCapacity {
+                reserved_memory_bytes: reserved_memory,
+                memory_capacity,
+                reserved_cpu_units: reserved_cpu,
+                cpu_capacity,
+            });
+        }
+        inner.config = next_config;
+        inner.capacity = next_capacity;
+        inner.disk_capacity_bytes = inner
+            .disk_available_bytes
+            .map(|available| available.saturating_sub(inner.config.disk_reserve_bytes));
+        inner.generation += 1;
+        Ok(PolicyUpdateOutcome {
+            snapshot: Self::snapshot_locked(&inner),
+            changed: true,
+        })
     }
 }
 
@@ -1558,4 +1705,153 @@ mod tests {
         );
         assert_eq!(g.snapshot().reserved_memory_bytes, 0);
     }
+    #[test]
+    fn policy_update_reconfigures_capacity_and_keeps_active_reservations() {
+        let config = GovernorConfig {
+            memory_cap_bytes: Some(1000),
+            safety_reserve_bytes: 100,
+            cpu_cap_units: None,
+            disk_reserve_bytes: 100,
+            heavy_memory_percent: 25,
+            pressure: PressurePolicy::default(),
+        };
+        let inputs = CapacityInputs {
+            physical_memory_bytes: None,
+            non_build_demand_bytes: 0,
+            cpu_units: Some(8),
+            disk_available_bytes: Some(5000),
+        };
+        let g = Governor::new(config, inputs);
+        let snap0 = g.snapshot();
+        assert_eq!(snap0.capacity.memory_bytes, Some(900));
+        assert_eq!(snap0.capacity.cpu_units, Some(8));
+        assert_eq!(snap0.disk_capacity_bytes, Some(4900));
+        let reservation = g
+            .try_reserve(ReservationRequest::new("job", 500, 1), snap0.generation)
+            .unwrap();
+        assert_eq!(reservation.generation, 1);
+
+        let out = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                memory_cap_bytes: Some(800),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap();
+        assert!(out.changed);
+        assert_eq!(out.snapshot.generation, 2);
+        assert_eq!(out.snapshot.capacity.memory_bytes, Some(700));
+        assert_eq!(out.snapshot.reserved_memory_bytes, 500);
+        assert_eq!(out.snapshot.available_memory_bytes, Some(200));
+        assert_eq!(g.config().memory_cap_bytes, Some(800));
+        let stale = g
+            .try_reserve(ReservationRequest::new("job2", 10, 1), snap0.generation)
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            GovernorError::StaleSnapshot {
+                provided: 0,
+                current: 2
+            }
+        ));
+
+        let out2 = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                cpu_cap_units: Some(2),
+                disk_reserve_bytes: Some(1000),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap();
+        assert!(out2.changed);
+        assert_eq!(out2.snapshot.generation, 3);
+        assert_eq!(out2.snapshot.capacity.cpu_units, Some(2));
+        assert_eq!(out2.snapshot.available_cpu_units, Some(1));
+        assert_eq!(out2.snapshot.disk_capacity_bytes, Some(4000));
+
+        let noop = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                memory_cap_bytes: Some(800),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap();
+        assert!(!noop.changed);
+        assert_eq!(noop.snapshot.generation, 3);
+        assert_eq!(noop.snapshot.reserved_memory_bytes, 500);
+    }
+
+    #[test]
+    fn policy_update_rejects_update_that_would_revoke_reservations() {
+        let g = governed(Some(1000), 100, Some(4));
+        let snap = g.snapshot();
+        g.try_reserve(ReservationRequest::new("job", 600, 2), snap.generation)
+            .unwrap();
+        let gen_before = g.snapshot().generation;
+
+        let err = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                memory_cap_bytes: Some(600),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GovernorError::ReservationsExceedCapacity {
+                reserved_memory_bytes: 600,
+                memory_capacity: Some(500),
+                reserved_cpu_units: 2,
+                cpu_capacity: Some(4)
+            }
+        ));
+        assert_eq!(err.code(), "HOPE_REQUEST_INVALID");
+        assert_eq!(g.snapshot().generation, gen_before);
+        assert_eq!(g.snapshot().capacity.memory_bytes, Some(900));
+        assert_eq!(g.snapshot().reserved_memory_bytes, 600);
+
+        let err = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                safety_reserve_bytes: Some(500),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, GovernorError::ReservationsExceedCapacity { .. }));
+
+        let err = g
+            .apply_policy_update(&GovernorPolicyUpdate {
+                cpu_cap_units: Some(1),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GovernorError::ReservationsExceedCapacity {
+                reserved_cpu_units: 2,
+                cpu_capacity: Some(1),
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            g.apply_policy_update(&GovernorPolicyUpdate::default()).unwrap_err(),
+            GovernorError::InvalidDemand(_)
+        ));
+        assert!(matches!(
+            g.apply_policy_update(&GovernorPolicyUpdate {
+                memory_cap_bytes: Some(0),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap_err(),
+            GovernorError::InvalidDemand(_)
+        ));
+        assert!(matches!(
+            g.apply_policy_update(&GovernorPolicyUpdate {
+                cpu_cap_units: Some(0),
+                ..GovernorPolicyUpdate::default()
+            })
+            .unwrap_err(),
+            GovernorError::InvalidDemand(_)
+        ));
+        assert_eq!(g.snapshot().reserved_memory_bytes, 600);
+        assert_eq!(g.snapshot().reserved_cpu_units, 2);
+        assert_eq!(g.snapshot().generation, gen_before);
+    }
+
 }

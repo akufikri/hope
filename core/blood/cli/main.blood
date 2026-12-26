@@ -273,6 +273,26 @@ pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys
         .SessionsCancel { id } => cmd_simple(global, "session.cancel", object_with_str("session_id", id))?,
         .Report { id, format } => cmd_report(global, id, format)?,
         .GovernorSnapshot => cmd_simple(global, "governor.snapshot", empty_object())?,
+        .GovernorSet { max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes } => {
+            let params: std.json.ObjectBuilder = std.json.object()
+            match max_memory_bytes {
+                .Some(v) => params.push("max_memory_bytes", std.json.Value.from_u64(v)),
+                .None => (),
+            }
+            match cpu_cap_units {
+                .Some(v) => params.push("cpu_cap_units", std.json.Value.from_u64(v)),
+                .None => (),
+            }
+            match safety_reserve_bytes {
+                .Some(v) => params.push("safety_reserve_bytes", std.json.Value.from_u64(v)),
+                .None => (),
+            }
+            match disk_reserve_bytes {
+                .Some(v) => params.push("disk_reserve_bytes", std.json.Value.from_u64(v)),
+                .None => (),
+            }
+            cmd_simple(global, "governor.set", params.finish())?
+        },
     }
 }
 

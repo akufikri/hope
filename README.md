@@ -141,10 +141,17 @@ hope sessions resume SESSION_ID
 hope sessions cancel SESSION_ID
 hope report SESSION_ID [--format json|text]
 hope governor snapshot
+hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
+                  [--safety-reserve SIZE] [--disk-reserve SIZE]
 ```
 
-`hope top`/`benchmark` and `governor set` are intentionally unsupported and exit 2
-rather than fabricate results. Secret-looking flags (password, token, keystore,
+`governor set` updates runtime admission caps atomically (binary sizes such as
+`4GiB`, `512MiB`, plain bytes accepted) and preserves active reservations; an
+unsafe change that would revoke reservations is rejected by the coordinator
+(`HOPE_REQUEST_INVALID`, CLI exit 2). The update is runtime-only and is not
+persisted across coordinator restarts.
+`hope top`/`benchmark` are intentionally unsupported and exit 2 rather than
+fabricate results. Secret-looking flags (password, token, keystore,
 signing keys, etc.) are rejected before dispatch with exit 2; signing secrets
 are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
 3 environment/connect failure or unsupported project/toolchain, 4 build
@@ -222,11 +229,13 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   secrets printed from files.
 - **Policy worker:** one process per coordinator, no hot-reload; failures close
   admission unless the explicit Rust fallback flag is enabled.
+- **Governor runtime policy:** `governor set` changes caps in memory only;
+  coordinator restart returns to CLI flags/defaults.
 - **Planner/scheduler constants** (demand margins, priority weights, aging) are
   provisional heuristics, not benchmarked measurements.
-- **Not implemented yet:** `hope top` (TUI), `hope benchmark`, `governor set`,
-  Linux/procfs telemetry, Windows support, H16 cache wiring into builds, and
-  the P0 benchmark/private-alpha gates (H02/H13/H14).
+- **Not implemented yet:** `hope top` (TUI), `hope benchmark`, Linux/procfs
+  telemetry, Windows support, H16 cache wiring into builds, and the P0
+  benchmark/private-alpha gates (H02/H13/H14).
 
 ## Contributing workflow
 

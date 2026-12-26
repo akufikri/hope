@@ -93,6 +93,20 @@ test "signing secret looking flags are rejected" {
     assert parse_err(args(["--token=abc", "doctor"])).contains("secrets are not accepted")
 }
 
+test "byte size parser handles binary units and rejects malformed or overflowing values" {
+    assert parse_byte_size("4096") == .Some(4096u64)
+    assert parse_byte_size("4GiB") == .Some(4_294_967_296u64)
+    assert parse_byte_size("512MiB") == .Some(536_870_912u64)
+    assert parse_byte_size("2048kiB") == .Some(2_097_152u64)
+    assert parse_byte_size("1gb") == .Some(1_073_741_824u64)
+    assert parse_byte_size("0") == .Some(0u64)
+    assert parse_byte_size("1.5GiB") is .None
+    assert parse_byte_size("4XB") is .None
+    assert parse_byte_size("GiB") is .None
+    assert parse_byte_size("") is .None
+    assert parse_byte_size("18446744073709551615GiB") is .None
+}
+
 test "sessions report and governor commands parse" {
     let p = parse_args(args(["sessions", "list"]))?
     assert p.command is .SessionsList
@@ -135,12 +149,48 @@ test "sessions report and governor commands parse" {
     assert parse_err(args(["report"])).contains("requires SESSION_ID")
     assert parse_args(args(["governor", "snapshot"]))?.command is .GovernorSnapshot
     match parse_args(args(["governor", "set", "--max-memory", "4GiB"]))?.command {
-        .Unsupported { name, reason } => {
-            assert name == "governor set"
-            assert reason.contains("not an IPC protocol v1 method")
+        .GovernorSet { max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes } => {
+            match max_memory_bytes {
+                .Some(v) => assert v == 4_294_967_296u64,
+                .None => assert false,
+            }
+            assert cpu_cap_units is .None
+            assert safety_reserve_bytes is .None
+            assert disk_reserve_bytes is .None
         },
         _ => assert false,
     }
+    match parse_args(args(["governor", "set", "--max-memory=2MiB", "--cpu-cap-units", "4", "--safety-reserve=0", "--disk-reserve", "1GiB"]))?.command {
+        .GovernorSet { max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes } => {
+            match max_memory_bytes {
+                .Some(v) => assert v == 2_097_152u64,
+                .None => assert false,
+            }
+            match cpu_cap_units {
+                .Some(v) => assert v == 4u64,
+                .None => assert false,
+            }
+            match safety_reserve_bytes {
+                .Some(v) => assert v == 0u64,
+                .None => assert false,
+            }
+            match disk_reserve_bytes {
+                .Some(v) => assert v == 1_073_741_824u64,
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["governor", "set"])).contains("requires at least one")
+    assert parse_err(args(["governor", "set", "--max-memory", "0"])).contains("greater than zero")
+    assert parse_err(args(["governor", "set", "--max-memory", "4XB"])).contains("byte size")
+    assert parse_err(args(["governor", "set", "--max-memory=1.5GiB"])).contains("byte size")
+    assert parse_err(args(["governor", "set", "--cpu-cap-units", "0"])).contains("greater than zero")
+    assert parse_err(args(["governor", "set", "--cpu-cap-units", "4294967296"])).contains("u32")
+    assert parse_err(args(["governor", "set", "--max-memory"])).contains("missing value")
+    assert parse_err(args(["governor", "set", "--bogus", "1"])).contains("unknown governor set option")
+    assert parse_err(args(["governor", "set", "extra"])).contains("unexpected argument")
+    assert parse_err(args(["governor", "set", "--max-memory", "1GiB", "--token", "x"])).contains("secrets are not accepted")
     match parse_args(args(["top"]))?.command {
         .Unsupported { name, reason } => {
             assert name == "top"
