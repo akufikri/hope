@@ -149,11 +149,14 @@ priv fn cmd_doctor(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.
     let hello: std.json.Value = rpc_hello(fd, tag)?
     let gov_reply = rpc(fd, tag, "governor.snapshot", empty_object())?
     let governor: std.json.Value = unwrap_reply(move gov_reply)?
+    let tool_reply = rpc(fd, tag, "toolchain.report", empty_object())?
+    let toolchain: std.json.Value = unwrap_reply(move tool_reply)?
     let o: std.json.ObjectBuilder = std.json.object()
     o.push("ok", std.json.Value.Bool { value: true })
     o.push("socket", std.json.Value.Str { value: socket })
     o.push("hello", hello)
     o.push("governor", governor)
+    o.push("toolchain", toolchain)
     print_json(o.finish())?
     0
 }

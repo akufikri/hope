@@ -65,6 +65,12 @@ pub struct VerificationConfig {
     pub android_sdk: Option<PathBuf>,
     /// JDK home used to locate `bin/jarsigner`.
     pub jdk_home: Option<PathBuf>,
+    /// Optional explicit aapt2 path (default: env `HOPE_AAPT2` or SDK build-tools).
+    pub aapt2: Option<PathBuf>,
+    /// Optional explicit bundletool path (default: env `HOPE_BUNDLETOOL` or PATH).
+    pub bundletool: Option<PathBuf>,
+    /// Expected Android application ID when the coordinator planned the build.
+    pub expected_application_id: Option<String>,
     /// Per-verifier timeout; a verifier that exceeds it is killed.
     pub timeout: Duration,
 }
@@ -76,9 +82,33 @@ impl Default for VerificationConfig {
             jarsigner: None,
             android_sdk: None,
             jdk_home: None,
+            aapt2: None,
+            bundletool: None,
+            expected_application_id: None,
             timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// Metadata observed from the verified artifact. Absent tools/fields stay
+/// `None`/empty (never fabricated); `bundletool_validated: None` means the
+/// optional bundletool check was not configured/available.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactMetadata {
+    #[serde(default)]
+    pub application_id: Option<String>,
+    #[serde(default)]
+    pub version_code: Option<String>,
+    #[serde(default)]
+    pub version_name: Option<String>,
+    #[serde(default)]
+    pub abis: Vec<String>,
+    #[serde(default)]
+    pub signer_sha256: Vec<String>,
+    #[serde(default)]
+    pub bundletool_validated: Option<bool>,
+    #[serde(default)]
+    pub bundletool_output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +119,8 @@ pub struct VerifiedArtifact {
     pub verifier: String,
     pub verifier_path: PathBuf,
     pub output_excerpt: String,
+    #[serde(default)]
+    pub metadata: ArtifactMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +479,102 @@ fn excerpt_marks_unsigned(output: &str) -> bool {
         || lower.contains("zip exception")
 }
 
+fn find_aapt2(sdk: Option<&Path>, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if is_executable_file(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(env_path) = std::env::var_os("HOPE_AAPT2").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_path);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    let sdk = sdk?;
+    let entries = fs::read_dir(sdk.join("build-tools")).ok()?;
+    let mut candidates: Vec<(Vec<(u64, String)>, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let bin = entry.path().join("aapt2");
+        if is_executable_file(&bin) {
+            candidates.push((version_key(&entry.file_name().to_string_lossy()), bin));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.pop().map(|(_, p)| p)
+}
+
+fn find_bundletool(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if is_executable_file(p) || (p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jar")) {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(env_path) = std::env::var_os("HOPE_BUNDLETOOL").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_path);
+        if is_executable_file(&p) || p.is_file() {
+            return Some(p);
+        }
+    }
+    which("bundletool")
+}
+
+fn quoted_value(text: &str, key: &str) -> Option<String> {
+    let marker = format!("{key}='");
+    let start = text.find(&marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
+fn parse_badging(output: &str) -> ArtifactMetadata {
+    let mut meta = ArtifactMetadata::default();
+    for line in output.lines() {
+        if line.starts_with("package:") {
+            meta.application_id = quoted_value(line, "name");
+            meta.version_code = quoted_value(line, "versionCode");
+            meta.version_name = quoted_value(line, "versionName");
+        } else if line.starts_with("native-code:") {
+            let mut rest = line;
+            while let Some(start) = rest.find('\'') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('\'') else { break };
+                let abi = &after[..end];
+                if !abi.is_empty() {
+                    meta.abis.push(abi.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    meta
+}
+
+fn parse_signer_digests(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        if line.contains("certificate SHA-256 digest:") {
+            if let Some((_, digest)) = line.split_once("digest:") {
+                let digest = digest.trim();
+                if !digest.is_empty() && !out.iter().any(|d| d == digest) {
+                    out.push(digest.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn disallowed_output(path: &Path, verifier: &'static str, excerpt: String) -> VerificationError {
+    VerificationError::Rejected {
+        path: path.to_path_buf(),
+        verifier,
+        exit: None,
+        output_excerpt: excerpt,
+        timed_out: false,
+    }
+}
+
 /// Verifies one artifact with the official tool for its kind.
 pub fn verify_artifact(
     path: &Path,
@@ -483,6 +611,7 @@ pub fn verify_artifact(
             let args = vec![
                 OsString::from("verify"),
                 OsString::from("--verbose"),
+                OsString::from("--print-certs"),
                 path.as_os_str().to_os_string(),
             ];
             let run = run_verifier(&tool, &args, config.timeout).map_err(|message| {
@@ -494,6 +623,51 @@ pub fn verify_artifact(
             })?;
             let exit_code = run.exit.as_ref().and_then(|e| e.code);
             if !run.timed_out && exit_code == Some(0) {
+                let mut metadata = ArtifactMetadata {
+                    signer_sha256: parse_signer_digests(&run.output),
+                    ..ArtifactMetadata::default()
+                };
+                let aapt2 = find_aapt2(config.android_sdk.as_deref(), config.aapt2.as_deref());
+                let aapt2_available = aapt2.is_some();
+                if let Some(aapt2) = aapt2 {
+                    let aapt_args = vec![
+                        OsString::from("dump"),
+                        OsString::from("badging"),
+                        path.as_os_str().to_os_string(),
+                    ];
+                    if let Ok(meta_run) = run_verifier(&aapt2, &aapt_args, config.timeout) {
+                        if meta_run.exit.as_ref().and_then(|e| e.code) == Some(0) {
+                            let parsed = parse_badging(&meta_run.output);
+                            metadata.application_id = parsed.application_id;
+                            metadata.version_code = parsed.version_code;
+                            metadata.version_name = parsed.version_name;
+                            metadata.abis = parsed.abis;
+                        }
+                    }
+                }
+                if let Some(expected) = &config.expected_application_id {
+                    match &metadata.application_id {
+                        Some(actual) if actual == expected => {}
+                        Some(actual) => {
+                            return Err(disallowed_output(
+                                path,
+                                "aapt2",
+                                format!("application id mismatch: expected {expected}, got {actual}"),
+                            ));
+                        }
+                        None => {
+                            if aapt2_available {
+                                return Err(disallowed_output(
+                                    path,
+                                    "aapt2",
+                                    format!(
+                                        "cannot confirm application id {expected}: aapt2 badging unavailable or unparseable"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
                 Ok(VerifiedArtifact {
                     path: path.to_path_buf(),
                     kind,
@@ -501,6 +675,7 @@ pub fn verify_artifact(
                     verifier: "apksigner".to_string(),
                     verifier_path: tool,
                     output_excerpt: run.output,
+                    metadata,
                 })
             } else {
                 Err(VerificationError::Rejected {
@@ -540,6 +715,54 @@ pub fn verify_artifact(
             // unsigned/error output markers are rejected above regardless of code.
             let warning_exit_ok = matches!(exit_code, Some(0) | Some(4) | Some(8) | Some(12));
             if !run.timed_out && verified_marker && warning_exit_ok && !unsigned {
+                let mut metadata = ArtifactMetadata::default();
+                if let Some(bundletool) = find_bundletool(config.bundletool.as_deref()) {
+                    let (program, prefix): (OsString, Vec<OsString>) = if bundletool
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        == Some("jar")
+                    {
+                        let java = config
+                            .jdk_home
+                            .as_ref()
+                            .map(|h| h.join("bin/java"))
+                            .filter(|p| is_executable_file(p))
+                            .or_else(|| which("java"))
+                            .ok_or_else(|| VerificationError::ToolMissing {
+                                tool: "bundletool",
+                                kind,
+                                searched: "java not found for jar-based bundletool".to_string(),
+                            })?;
+                        (
+                            java.into_os_string(),
+                            vec![OsString::from("-jar"), bundletool.clone().into_os_string()],
+                        )
+                    } else {
+                        (bundletool.clone().into_os_string(), Vec::new())
+                    };
+                    let mut bt_args = prefix;
+                    bt_args.push(OsString::from("validate"));
+                    bt_args.push(OsString::from("--bundle"));
+                    bt_args.push(path.as_os_str().to_os_string());
+                    let bt_run = run_verifier(Path::new(&program), &bt_args, config.timeout)
+                        .map_err(|message| VerificationError::ToolMissing {
+                            tool: "bundletool",
+                            kind,
+                            searched: message,
+                        })?;
+                    let bt_ok = bt_run.exit.as_ref().and_then(|e| e.code) == Some(0);
+                    metadata.bundletool_validated = Some(bt_ok);
+                    metadata.bundletool_output = Some(bt_run.output.clone());
+                    if !bt_ok || bt_run.timed_out {
+                        return Err(VerificationError::Rejected {
+                            path: path.to_path_buf(),
+                            verifier: "bundletool",
+                            exit: bt_run.exit,
+                            output_excerpt: bt_run.output,
+                            timed_out: bt_run.timed_out,
+                        });
+                    }
+                }
                 Ok(VerifiedArtifact {
                     path: path.to_path_buf(),
                     kind,
@@ -547,6 +770,7 @@ pub fn verify_artifact(
                     verifier: "jarsigner".to_string(),
                     verifier_path: tool,
                     output_excerpt: run.output,
+                    metadata,
                 })
             } else {
                 Err(VerificationError::Rejected {

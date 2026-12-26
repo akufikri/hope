@@ -209,6 +209,9 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
   stage/phase `verify`); `CANCELLED` prints status and exits 6.
 - `sessions list|pause|resume|cancel` map to the corresponding protocol methods
   and print result JSON.
+- `doctor` calls `hello`, `governor.snapshot` and `toolchain.report`, and prints
+  coordinator/policy state plus Android SDK/build-tools, JDK version/major,
+  Gradle and optional Flutter versions/compatibility (read-only probes).
 - `report ID` calls `report.get`; `--format json` (default) prints the raw result
   JSON, `--format text` prints stable `key value` lines plus event list.
 - `governor snapshot` calls `governor.snapshot` and prints result JSON.

@@ -32,6 +32,9 @@ fn config() -> VerificationConfig {
         jarsigner: Some(fake_jarsigner()),
         android_sdk: None,
         jdk_home: None,
+        aapt2: None,
+        bundletool: None,
+        expected_application_id: None,
         timeout: Duration::from_secs(10),
     }
 }
@@ -196,6 +199,9 @@ fn missing_tools_fail_with_toolchain_missing_code() {
         jarsigner: Some(dir.path().join("no-such-jarsigner")),
         android_sdk: None,
         jdk_home: None,
+        aapt2: None,
+        bundletool: None,
+        expected_application_id: None,
         timeout: Duration::from_secs(5),
     };
     let err = verify_artifact(&apk, ArtifactKind::Apk, &cfg).unwrap_err();
@@ -353,6 +359,9 @@ fn resolves_tools_from_sdk_and_jdk_through_verification_config() {
         jarsigner: None,
         android_sdk: Some(repo_root().join("fixtures/fake-toolchain/fake-sdk")),
         jdk_home: Some(repo_root().join("fixtures/fake-toolchain/fake-jdk")),
+        aapt2: None,
+        bundletool: None,
+        expected_application_id: None,
         timeout: Duration::from_secs(10),
     };
     let apk_res = verify_artifact(&apk, ArtifactKind::Apk, &cfg).unwrap();
@@ -360,4 +369,62 @@ fn resolves_tools_from_sdk_and_jdk_through_verification_config() {
     let aab_res = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap();
     assert_eq!(aab_res.verifier, "jarsigner");
     drop(dir);
+}
+
+
+#[test]
+fn apk_metadata_checks_application_id_and_records_versions_and_abis() {
+    let dir = tempfile::tempdir().unwrap();
+    let apk = write_artifact(dir.path(), "app.apk", "PK-VALID-APK meta\n");
+    let aapt2 = dir.path().join("aapt2");
+    fs::write(
+        &aapt2,
+        "#!/bin/sh\ncat <<'OUT'\npackage: name='com.hope.real' versionCode='7' versionName='1.2.3'\nnative-code: 'arm64-v8a' 'armeabi-v7a'\nOUT\n",
+    )
+    .unwrap();
+    fs::set_permissions(&aapt2, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = VerificationConfig {
+        aapt2: Some(aapt2),
+        expected_application_id: Some("com.hope.real".to_string()),
+        ..config()
+    };
+    let verified = verify_artifact(&apk, ArtifactKind::Apk, &cfg).unwrap();
+    assert_eq!(verified.metadata.application_id.as_deref(), Some("com.hope.real"));
+    assert_eq!(verified.metadata.version_code.as_deref(), Some("7"));
+    assert_eq!(verified.metadata.version_name.as_deref(), Some("1.2.3"));
+    assert_eq!(verified.metadata.abis, vec!["arm64-v8a", "armeabi-v7a"]);
+
+    let mismatch = VerificationConfig {
+        expected_application_id: Some("com.other.app".to_string()),
+        ..cfg
+    };
+    let err = verify_artifact(&apk, ArtifactKind::Apk, &mismatch).unwrap_err();
+    assert_eq!(err.code(), "HOPE_VERIFY_FAILED");
+    assert!(err.to_string().contains("application id mismatch"), "{err}");
+}
+
+#[test]
+fn aab_bundletool_validation_is_recorded_and_failure_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let aab = write_artifact(dir.path(), "app.aab", "AAB-VERIFIED bundle\n");
+    let bundletool = dir.path().join("bundletool");
+    fs::write(
+        &bundletool,
+        "#!/bin/sh\nif [ \"$1\" = validate ] && [ \"$2\" = --bundle ]; then echo 'bundle validated'; exit 0; fi\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bundletool, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = VerificationConfig {
+        bundletool: Some(bundletool.clone()),
+        ..config()
+    };
+    let verified = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap();
+    assert_eq!(verified.metadata.bundletool_validated, Some(true));
+    assert!(verified.metadata.bundletool_output.unwrap_or_default().contains("bundle validated"));
+
+    fs::write(&bundletool, "#!/bin/sh\necho 'invalid bundle' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&bundletool, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap_err();
+    assert_eq!(err.code(), "HOPE_VERIFY_FAILED");
+    assert!(err.to_string().contains("invalid bundle"), "{err}");
 }
