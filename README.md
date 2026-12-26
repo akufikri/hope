@@ -255,8 +255,14 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   single-app root Gradle projects (`gradlew` + `settings.gradle(.kts)` +
   `app/build.gradle(.kts)`) with Kotlin plugin or `.kt` sources; multi-module
   Kotlin builds are not supported yet.
-- **macOS-first:** telemetry is macOS-only; non-macOS returns an honest
-  all-unknown stub. Linux code paths compile by inspection but are untested.
+- **Platforms:** telemetry is implemented and verified on macOS and Linux
+  (Linux `/proc/meminfo`, `/proc/loadavg`, `/proc/pressure/*` PSI, `statvfs` +
+  `/proc/mounts`); Windows remains an honest all-unknown stub. Linux CI runs the
+  Rust workspace tests, Blood tests/check and e2e core/full/cache scripts; see
+  `.github/workflows/linux-ci.yml`. Linux pressure uses explicit PSI `some
+  avg10` thresholds (<15 normal, 15..<40 warning, >=40 critical); missing PSI
+  stays unknown, and fields with no Linux equivalent stay null in
+  `unknown_fields`.
 - **Cache scope decision:** `hope-cache` BLAKE3 CAS is wired as an opt-in
   verified-artifact archive (`--cache-max-mb`, `--cache-dir`, `cache.stats/
   clear`, `cache.artifact` events). It never skips/bypasses Gradle execution

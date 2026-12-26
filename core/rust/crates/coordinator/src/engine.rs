@@ -1385,6 +1385,9 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
     let identity = process.identity().clone();
     let pid = identity.pid;
     let pgid = process.pgid();
+    // Capture an initial RSS sample before bookkeeping: very fast fake
+    // toolchains can exit before the wait loop's first probe on Linux.
+    let initial_rss = process_rss_bytes(pid).unwrap_or(0);
     {
         let _guard = core.lock_ops();
         let now = now_ms();
@@ -1418,7 +1421,7 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
 
     // Wait loop: poll process, sample tree RSS, watch cancellation.
     let mut exit_info: Option<ExitInfo> = None;
-    let mut peak_rss: u64 = 0;
+    let mut peak_rss: u64 = initial_rss;
     let mut last_rss_sample: Option<Instant> = None;
     let mut poll_count: u64 = 0;
     let mut cancel_mode = false;
@@ -1440,6 +1443,19 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 _ => {}
             }
         }
+        // Sample before reaping: fast fake toolchains can exit between
+        // try_wait() and the first RSS probe, which would report a fake zero.
+        let now_inst = Instant::now();
+        let do_sample = last_rss_sample
+            .map(|t| now_inst.duration_since(t) >= Duration::from_millis(100))
+            .unwrap_or(true);
+        if do_sample {
+            last_rss_sample = Some(now_inst);
+            let rss = sample_tree_rss(pid, pgid);
+            if rss > peak_rss {
+                peak_rss = rss;
+            }
+        }
         match process.try_wait() {
             Ok(Some(info)) => {
                 exit_info = Some(info);
@@ -1450,17 +1466,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 core.append_log(session_id, &format!("wait error: {err}"));
                 cancel_mode = true;
                 break;
-            }
-        }
-        let now_inst = Instant::now();
-        let do_sample = last_rss_sample
-            .map(|t| now_inst.duration_since(t) >= Duration::from_millis(100))
-            .unwrap_or(true);
-        if do_sample {
-            last_rss_sample = Some(now_inst);
-            let rss = sample_tree_rss(pid, pgid);
-            if rss > peak_rss {
-                peak_rss = rss;
             }
         }
         poll_count += 1;

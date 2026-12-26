@@ -1,11 +1,9 @@
-//! Platform telemetry (H05). macOS implementation uses `sysctl`/`host_statistics64`/
-//! `statfs`; any value that cannot be probed is reported as `null`/`None` and
-//! listed in `unknown_fields` — never as a fake zero. Capability flags record
-//! which probes are actually supported/working on this machine.
-//!
-//! Linux/Windows behavior in this build: every platform value is unknown
-//! (`capabilities.* = false`, values `null`, a note explains the stub). Linux
-//! procfs/PSI support is H17 in `docs/SPEC-TASK.md` and is not fabricated here.
+//! Platform telemetry (H05/H17). macOS uses `sysctl`/`host_statistics64`/
+//! `statfs`; Linux uses `/proc/meminfo`, `/proc/loadavg`, `/proc/pressure/*`
+//! (PSI), `statvfs` and `/proc/mounts`. Any value that cannot be probed is
+//! reported as `null`/`None` and listed in `unknown_fields` — never as a fake
+//! zero. Capability flags record which probes are actually supported/working
+//! on this machine. Other platforms (Windows) stay an honest all-unknown stub.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -390,13 +388,267 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs;
+    use std::mem;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn parse_meminfo_kb(text: &str) -> Option<(u64, u64, u64, u64, u64, u64)> {
+        let mut total = None;
+        let mut available = None;
+        let mut free = None;
+        let mut inactive = None;
+        let mut swap_total = None;
+        let mut swap_free = None;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let key = parts.next()?;
+            let value: u64 = parts.next()?.parse().ok()?;
+            let value = value.saturating_mul(1024);
+            match key {
+                "MemTotal:" => total = Some(value),
+                "MemAvailable:" => available = Some(value),
+                "MemFree:" => free = Some(value),
+                "Inactive:" => inactive = Some(value),
+                "SwapTotal:" => swap_total = Some(value),
+                "SwapFree:" => swap_free = Some(value),
+                _ => {}
+            }
+        }
+        Some((total?, available?, free?, inactive?, swap_total?, swap_free?))
+    }
+
+    fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.starts_with("some ") {
+                continue;
+            }
+            for token in line.split_whitespace() {
+                if let Some(value) = token.strip_prefix("avg10=") {
+                    return value.parse::<f64>().ok().filter(|v| v.is_finite());
+                }
+            }
+        }
+        None
+    }
+
+    /// PSI `some avg10` percent → existing pressure enum raw values
+    /// (1 normal, 2 warning, 4 critical). Thresholds are explicit and
+    /// documented in capabilities.notes; missing PSI stays unknown.
+    fn pressure_raw_from_psi(avg10: f64) -> u32 {
+        if avg10 >= 40.0 {
+            4
+        } else if avg10 >= 15.0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn parse_loadavg(text: &str) -> Option<(f64, f64, f64)> {
+        let mut parts = text.split_whitespace();
+        let a = parts.next()?.parse::<f64>().ok()?;
+        let b = parts.next()?.parse::<f64>().ok()?;
+        let c = parts.next()?.parse::<f64>().ok()?;
+        if [a, b, c].iter().all(|v| v.is_finite()) {
+            Some((a, b, c))
+        } else {
+            None
+        }
+    }
+
+    fn unescape_mount(value: &str) -> String {
+        value
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    }
+
+    fn mount_fstype_for(path: &Path, mounts: &str) -> Option<String> {
+        let canonical = fs::canonicalize(path).ok()?;
+        let mut best: Option<(usize, String)> = None;
+        for line in mounts.lines() {
+            let mut fields = line.split_whitespace();
+            let _dev = fields.next()?;
+            let mp_raw = fields.next()?;
+            let fstype = fields.next()?;
+            let mp = unescape_mount(mp_raw);
+            let mp_path = Path::new(&mp);
+            if canonical == mp_path || canonical.starts_with(mp_path) {
+                let len = mp.len();
+                if best.as_ref().map(|(l, _)| len > *l).unwrap_or(true) {
+                    best = Some((len, fstype.to_string()));
+                }
+            }
+        }
+        best.map(|(_, fstype)| fstype)
+    }
+
+    fn disk_usage(path: &Path) -> Option<(String, u64, u64)> {
+        let canonical = fs::canonicalize(path).ok()?;
+        let cpath = CString::new(canonical.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { mem::zeroed() };
+        let r = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+        if r != 0 {
+            return None;
+        }
+        let fstype = fs::read_to_string("/proc/mounts")
+            .ok()
+            .and_then(|mounts| mount_fstype_for(&canonical, &mounts))
+            .unwrap_or_else(|| "unknown".to_string());
+        let block = st.f_frsize as u64;
+        let total = (st.f_blocks as u64).saturating_mul(block);
+        let available = (st.f_bavail as u64).saturating_mul(block);
+        Some((fstype, total, available))
+    }
+
+    pub fn sample(disk_path: &Path) -> TelemetrySnapshot {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size_bytes = if page_size > 0 { Some(page_size as u64) } else { None };
+        let meminfo = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| parse_meminfo_kb(&text));
+        let mut notes = Vec::new();
+        let mut pressure_raw = None;
+        let psi_text = fs::read_to_string("/proc/pressure/memory").ok();
+        if let Some(text) = psi_text.as_deref() {
+            if let Some(avg10) = parse_psi_some_avg10(text) {
+                pressure_raw = Some(pressure_raw_from_psi(avg10));
+                notes.push(
+                    "memory pressure from /proc/pressure/memory some avg10: <15 normal, 15..<40 warning, >=40 critical".to_string(),
+                );
+            } else {
+                notes.push("/proc/pressure/memory unreadable or missing some avg10; pressure unknown".to_string());
+            }
+        } else {
+            notes.push("PSI /proc/pressure/memory unavailable; pressure unknown".to_string());
+        }
+        let pressure_level = pressure_raw.and_then(memory_pressure_from_raw);
+
+        let mut memory = MemoryTelemetry {
+            pressure_raw,
+            pressure_level,
+            page_size_bytes,
+            ..MemoryTelemetry::default()
+        };
+        if let Some((total, available, free, inactive, swap_total, swap_free)) = meminfo {
+            memory.total_bytes = Some(total);
+            memory.available_bytes = Some(available.min(total));
+            memory.free_bytes = Some(free);
+            memory.inactive_bytes = Some(inactive);
+            memory.swap_total_bytes = Some(swap_total);
+            memory.swap_used_bytes = Some(swap_total.saturating_sub(swap_free));
+        }
+
+        let loads = fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|text| parse_loadavg(&text));
+        let logical_cores = std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get() as u32)
+            .filter(|v| *v > 0);
+        let cpu = CpuTelemetry {
+            logical_cores,
+            load_average_1m: loads.map(|l| l.0),
+            load_average_5m: loads.map(|l| l.1),
+            load_average_15m: loads.map(|l| l.2),
+        };
+
+        let disk_probe = disk_usage(disk_path);
+        let disk = DiskTelemetry {
+            path: disk_path.display().to_string(),
+            filesystem: disk_probe.as_ref().map(|d| d.0.clone()),
+            total_bytes: disk_probe.as_ref().map(|d| d.1),
+            available_bytes: disk_probe.as_ref().map(|d| d.2),
+        };
+
+        let capabilities = TelemetryCapabilities {
+            platform: "linux".to_string(),
+            memory: meminfo.is_some(),
+            memory_pressure: pressure_raw.is_some(),
+            swap: meminfo.is_some(),
+            cpu: cpu.logical_cores.is_some() && loads.is_some(),
+            disk: disk_probe.is_some(),
+            notes,
+        };
+        let mut snapshot = TelemetrySnapshot {
+            sampled_at_ms: now_ms(),
+            capabilities,
+            memory,
+            cpu,
+            disk,
+            unknown_fields: Vec::new(),
+        };
+        collect_unknown(&mut snapshot);
+        snapshot
+    }
+
+    #[cfg(test)]
+    mod linux_tests {
+        use super::*;
+
+        #[test]
+        fn parses_proc_meminfo_loadavg_and_psi() {
+            let mem = "MemTotal:        2048000 kB\nMemFree:  100000 kB\nMemAvailable: 500000 kB\nInactive: 250000 kB\nSwapTotal: 1000 kB\nSwapFree: 400 kB\n";
+            let parsed = parse_meminfo_kb(mem).unwrap();
+            assert_eq!(parsed.0, 2048000 * 1024);
+            assert_eq!(parsed.1, 500000 * 1024);
+            assert_eq!(parsed.4, 1000 * 1024);
+            assert_eq!(parsed.5, 400 * 1024);
+            let psi = "some avg10=12.50 avg60=3.00 avg300=1.00 total=9\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+            assert!((parse_psi_some_avg10(psi).unwrap() - 12.5).abs() < 1e-9);
+            assert_eq!(pressure_raw_from_psi(0.0), 1);
+            assert_eq!(pressure_raw_from_psi(15.0), 2);
+            assert_eq!(pressure_raw_from_psi(40.0), 4);
+            assert_eq!(parse_loadavg("0.50 0.25 0.10 1/100 1234\n"), Some((0.5, 0.25, 0.1)));
+        }
+
+        #[test]
+        fn parses_longest_mount_point() {
+            let mounts = "/dev/sda1 / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sdb1 /tmp/ws xfs rw 0 0\n";
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let path = dir.path().join("sub");
+            std::fs::create_dir_all(&path).unwrap();
+            let fstype = mount_fstype_for(&path, mounts).unwrap();
+            assert_eq!(fstype, "tmpfs", "test dir is under /tmp unless /tmp/ws matches");
+        }
+
+        #[test]
+        fn linux_snapshot_capabilities_are_honest() {
+            let dir = tempfile::tempdir().unwrap();
+            let snap = sample(dir.path());
+            assert_eq!(snap.capabilities.platform, "linux");
+            assert!(snap.capabilities.memory, "proc meminfo should be readable");
+            assert!(snap.capabilities.cpu, "proc loadavg + cores should be readable");
+            assert!(snap.capabilities.disk, "statvfs should work on temp dir");
+            if snap.memory.pressure_level.is_some() {
+                assert!(snap.capabilities.memory_pressure);
+                assert!(snap.memory.pressure_raw.is_some());
+            } else {
+                assert!(!snap.capabilities.memory_pressure);
+                assert!(snap.unknown_fields.iter().any(|f| f == "memory.pressure_level"));
+            }
+            let total = snap.memory.total_bytes.unwrap();
+            let available = snap.memory.available_bytes.unwrap();
+            assert!(total > 0 && available > 0 && available <= total);
+            assert!(snap.disk.total_bytes.unwrap() > 0);
+            assert!(snap.disk.available_bytes.unwrap() <= snap.disk.total_bytes.unwrap());
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::*;
     use std::path::Path;
 
-    /// Non-macOS stub: reports capability=false and leaves every platform value
-    /// unknown. Linux procfs/PSI support is H17 and not implemented here.
+    /// Other platforms (Windows research) remain an honest all-unknown stub.
     pub fn sample(disk_path: &Path) -> TelemetrySnapshot {
         let mut snapshot = TelemetrySnapshot {
             sampled_at_ms: now_ms(),
@@ -408,7 +660,7 @@ mod platform {
                 cpu: false,
                 disk: false,
                 notes: vec![
-                    "platform telemetry is only implemented for macOS in this build; values are unknown (null), not zero".to_string(),
+                    "platform telemetry is implemented for macOS and Linux; other platforms stay unknown (null), not zero".to_string(),
                 ],
             },
             memory: MemoryTelemetry::default(),

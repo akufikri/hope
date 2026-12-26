@@ -1,0 +1,53 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq python3 curl ca-certificates
+      - name: Install Blood 0.0.23
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" /tmp/blood-extract
+          curl -fsSL -o /tmp/blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood-extract
+          BIN="$(find /tmp/blood-extract -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$BIN"
+          cp "$BIN" "$HOME/.local/bin/blood"
+          chmod +x "$HOME/.local/bin/blood"
+          export PATH="$HOME/.local/bin:$PATH"
+          # Bootstrap only ships the compiler binary; install the full
+          # toolchain (std-store, share, launcher symlinks) for check/test.
+          blood toolchain install 0.0.23
+          blood toolchain default 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+      - name: Rust workspace tests (Linux procfs/PSI, process, state, IPC)
+        run: cargo test --manifest-path core/rust/Cargo.toml --workspace
+      - name: Blood compiler check and tests
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood-bin:$PATH"
+          cd core/blood
+          blood check
+          blood test
+      - name: Linux e2e core (IPC, process, recovery, fake policy workers)
+        run: /bin/bash tests/e2e_core.sh
+      - name: Linux e2e full (real Blood worker/CLI, fake toolchain)
+        run: /bin/bash tests/e2e_full.sh
+      - name: Linux e2e cache
+        run: /bin/bash tests/e2e_cache.sh
