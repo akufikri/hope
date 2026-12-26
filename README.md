@@ -1,3 +1,7 @@
+<p align="center">
+  <img width="150" height="150" alt="hope_logo" src="https://github.com/user-attachments/assets/f4ba9f49-8d0c-438a-adc8-f70c91d825ed" />
+</p>
+
 <h1 align="center">Hope</h1>
 
 <p align="center"><strong>Build more. Consume less.</strong></p>
