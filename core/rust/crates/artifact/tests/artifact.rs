@@ -126,6 +126,68 @@ fn jarsigner_output_mentioning_unsigned_is_rejected_even_with_exit_zero() {
 }
 
 #[test]
+fn jarsigner_strict_warnings_for_self_signed_android_aab_are_accepted() {
+    // Real jarsigner -verify -strict exits 4 for Android debug/upload-signed AABs
+    // because the signing certificate is self-signed and lacks a timestamp.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("jarsigner");
+    fs::write(
+        &script,
+        "#!/bin/sh\ncat <<'OUT'\njar verified, with signer errors.\nThis jar contains entries whose signer certificate is self-signed.\nThis jar contains signatures that do not include a timestamp.\nOUT\nexit 4\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let aab = write_artifact(dir.path(), "app-release.aab", "real signed bundle\n");
+    let cfg = VerificationConfig {
+        jarsigner: Some(script),
+        ..config()
+    };
+    let verified = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap();
+    assert!(verified.output_excerpt.contains("jar verified, with signer errors"));
+}
+
+#[test]
+fn jarsigner_unsigned_entries_and_digest_errors_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let aab = write_artifact(dir.path(), "app-release.aab", "tampered bundle\n");
+
+    let unsigned_entries = dir.path().join("jarsigner-unsigned-entries");
+    fs::write(
+        &unsigned_entries,
+        "#!/bin/sh\ncat <<'OUT'\njar verified, with signer errors.\nThis jar contains unsigned entries which have not been integrity-checked.\nOUT\nexit 20\n",
+    )
+    .unwrap();
+    fs::set_permissions(&unsigned_entries, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = VerificationConfig {
+        jarsigner: Some(unsigned_entries),
+        ..config()
+    };
+    let err = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap_err();
+    match err {
+        VerificationError::Rejected { ref output_excerpt, .. } => {
+            assert!(output_excerpt.contains("unsigned entries"), "{output_excerpt}");
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+    assert_eq!(err.code(), "HOPE_VERIFY_FAILED");
+
+    let digest_error = dir.path().join("jarsigner-digest-error");
+    fs::write(
+        &digest_error,
+        "#!/bin/sh\necho 'jarsigner: java.lang.SecurityException: SHA-256 digest error for base/dex/classes.dex' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&digest_error, fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = VerificationConfig {
+        jarsigner: Some(digest_error),
+        ..config()
+    };
+    let err = verify_artifact(&aab, ArtifactKind::Aab, &cfg).unwrap_err();
+    assert!(matches!(err, VerificationError::Rejected { .. }));
+    assert!(err.to_string().contains("digest error"), "{err}");
+}
+
+#[test]
 fn missing_tools_fail_with_toolchain_missing_code() {
     let dir = tempfile::tempdir().unwrap();
     let apk = write_artifact(dir.path(), "app.apk", "PK-VALID-APK x\n");

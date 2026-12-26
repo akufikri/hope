@@ -4,8 +4,12 @@
 //! Uses the official Android/JDK tooling as external processes (never custom
 //! cryptography, never a shell):
 //! - APK: `apksigner verify --verbose <apk>` (exit 0 means verified).
-//! - AAB: `jarsigner -verify -strict <aab>` (exit 0 and output must not report
-//!   the archive as unsigned / not signed).
+//! - AAB: `jarsigner -verify -strict <aab>`. Android signing certificates are
+//!   self-signed (debug/upload keys), so jarsigner exits 4 ("jar verified,
+//!   with signer errors") for valid archives without a trusted chain or
+//!   timestamp. Verification accepts strict warning exits only when the output
+//!   confirms `jar verified` and reports no unsigned entries/manifest or
+//!   integrity error. Unsigned archives and unsigned/tampered entries fail.
 //!
 //! Tools are resolved from an explicit configured path first, then env
 //! overrides, then the Android SDK `build-tools/<highest>/apksigner` and the
@@ -438,6 +442,9 @@ fn excerpt_marks_unsigned(output: &str) -> bool {
         || lower.contains("verification failed")
         || lower.contains("does not verify")
         || lower.contains("jar will be treated as unsigned")
+        || lower.contains("digest error")
+        || lower.contains("securityexception")
+        || lower.contains("zip exception")
 }
 
 /// Verifies one artifact with the official tool for its kind.
@@ -526,7 +533,13 @@ pub fn verify_artifact(
             })?;
             let exit_code = run.exit.as_ref().and_then(|e| e.code);
             let unsigned = excerpt_marks_unsigned(&run.output);
-            if !run.timed_out && exit_code == Some(0) && !unsigned {
+            let verified_marker = run.output.to_ascii_lowercase().contains("jar verified");
+            // jarsigner -strict warning bitmask for self-signed Android certs /
+            // missing timestamp (4) and related warning classes (8/12). Exit 1/2
+            // (I/O, zip, digest errors) and 16/20 (unsigned entries) still fail;
+            // unsigned/error output markers are rejected above regardless of code.
+            let warning_exit_ok = matches!(exit_code, Some(0) | Some(4) | Some(8) | Some(12));
+            if !run.timed_out && verified_marker && warning_exit_ok && !unsigned {
                 Ok(VerifiedArtifact {
                     path: path.to_path_buf(),
                     kind,
