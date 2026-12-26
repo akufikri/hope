@@ -93,6 +93,26 @@ stop_daemon() { # stop_daemon <home> -> asserts graceful exit 0 + socket removed
     [ ! -S "$socket" ] || fail "socket $socket still present after shutdown"
 }
 
+wait_live_started_pid() { # wait_live_started_pid <socket> <session-id> [timeout-seconds]
+    local socket="$1" sid="$2" timeout="${3:-10}"
+    local deadline=$((SECONDS + timeout)) out pid state
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        out="$("$CLIENT" --socket "$socket" session.status "{\"session_id\":\"$sid\"}" 2>/dev/null || true)"
+        pid="$(printf '%s' "$out" | jq -r '[.events[]? | select(.type=="process.started")][-1].payload.pid // empty' 2>/dev/null || true)"
+        state="$(printf '%s' "$out" | jq -r '.session.state // empty' 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            printf '%s' "$pid"
+            return 0
+        fi
+        case "$state" in
+            FAILED|SUCCEEDED|CANCELLED) echo "session $sid became $state before process.started pid was live" >&2; return 1 ;;
+        esac
+        sleep 0.05
+    done
+    echo "timed out waiting for live process.started pid for session $sid; last: $out" >&2
+    return 1
+}
+
 wait_state() { # wait_state <socket> <session-id> <expected-regex> [timeout-seconds]
     local socket="$1" sid="$2" pattern="$3" timeout="${4:-20}"
     local deadline=$((SECONDS + timeout)) out state
@@ -221,9 +241,8 @@ copy_fixture rn-expo-app "$WS_SLOW"
 : > "$WS_SLOW/.fixture-slow"
 SUBMIT_SLOW="$("$CLIENT" --socket "$SOCK1" session.submit "$(jq -n --arg w "$WS_SLOW" '{workspace:$w, artifact:"apk"}')")"
 SID_SLOW="$(printf '%s' "$SUBMIT_SLOW" | jq -r '.session.id')"
-STATUS_RUNNING="$(wait_state "$SOCK1" "$SID_SLOW" RUNNING 10)" || fail "slow build never reached RUNNING: $STATUS_RUNNING"
-SLOW_PID="$(printf '%s' "$STATUS_RUNNING" | jq -r '[.events[] | select(.type=="process.started")][-1].payload.pid')"
-[ -n "$SLOW_PID" ] && kill -0 "$SLOW_PID" 2>/dev/null || fail "slow build process not alive"
+wait_state "$SOCK1" "$SID_SLOW" RUNNING 10 >/dev/null || fail "slow build never reached RUNNING"
+SLOW_PID="$(wait_live_started_pid "$SOCK1" "$SID_SLOW" 10)" || fail "slow build process not alive"
 BUSY_ERR="$("$CLIENT" --socket "$SOCK1" session.submit "$(jq -n --arg w "$WS_SLOW" --arg rid "busy-dup-$RANDOM" '{workspace:$w, artifact:"apk"}')" 2>&1 >/dev/null || true)"
 [ "$(printf '%s' "$BUSY_ERR" | jq -r '.error.code // empty')" = "HOPE_WORKSPACE_BUSY" ] \
     || fail "second submit on busy workspace should fail HOPE_WORKSPACE_BUSY, got: $BUSY_ERR"
@@ -296,8 +315,8 @@ copy_fixture rn-expo-app "$WS_CRASH"
 : > "$WS_CRASH/.fixture-slow"
 SUBMIT_CRASH="$("$CLIENT" --socket "$SOCK3" session.submit "$(jq -n --arg w "$WS_CRASH" '{workspace:$w, artifact:"apk"}')")"
 SID_CRASH="$(printf '%s' "$SUBMIT_CRASH" | jq -r '.session.id')"
-STATUS_CRASH_RUN="$(wait_state "$SOCK3" "$SID_CRASH" RUNNING 10)" || fail "crash build never reached RUNNING"
-CRASH_PID="$(printf '%s' "$STATUS_CRASH_RUN" | jq -r '[.events[] | select(.type=="process.started")][-1].payload.pid')"
+wait_state "$SOCK3" "$SID_CRASH" RUNNING 10 >/dev/null || fail "crash build never reached RUNNING"
+CRASH_PID="$(wait_live_started_pid "$SOCK3" "$SID_CRASH" 10)" || fail "crash build process not alive"
 kill -KILL "$COORD_PID"
 wait "$COORD_PID" 2>/dev/null || true
 COORD_PID=""
