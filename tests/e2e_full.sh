@@ -15,11 +15,9 @@ cargo build --manifest-path core/rust/Cargo.toml --quiet
 
 BLOOD_POLICY="$ROOT/core/blood/policy/hope-policy"
 BLOOD_CLI="$ROOT/core/blood/cli/hope"
-if [ ! -x "$BLOOD_POLICY" ] || [ ! -x "$BLOOD_CLI" ]; then
-    echo "==> building Blood policy worker and CLI"
-    (cd "$ROOT/core/blood" && blood build hope_policy.main -o policy/hope-policy \
-        && blood build hope_cli.main -o cli/hope)
-fi
+echo "==> building Blood policy worker and CLI"
+(cd "$ROOT/core/blood" && blood build hope_policy.main -o policy/hope-policy \
+    && blood build hope_cli.main -o cli/hope)
 [ -x "$BLOOD_POLICY" ] || { echo "missing Blood policy worker: $BLOOD_POLICY" >&2; exit 1; }
 [ -x "$BLOOD_CLI" ] || { echo "missing Blood CLI: $BLOOD_CLI" >&2; exit 1; }
 
@@ -189,12 +187,12 @@ CAPACITY_MEM="$(printf '%s' "$GOV1" | jq -r '.governor.capacity.memory_bytes')"
 pass "coordinator runs real Blood worker: hello + governor.snapshot report engine=blood-policy healthy=true"
 
 DOCTOR="$("$BLOOD_CLI" --home "$HOME1" doctor)"
-printf '%s' "$DOCTOR" | jq -e '.ok == true and .hello.server == "hope-coordinator" and .hello.policy.engine == "blood-policy" and .hello.policy.healthy == true and (.governor.governor.pressure | type == "string")' >/dev/null \
+printf '%s' "$DOCTOR" | jq -e '.ok == true and .hello.server == "hope-coordinator" and .hello.policy.engine == "blood-policy" and .hello.policy.healthy == true and (.governor.governor.pressure | type == "string") and (.hello.capabilities | index("toolchain.report") != null) and (.toolchain.android_sdk | type == "object") and (.toolchain.jdk | type == "object") and (.toolchain.compatible | type == "boolean")' >/dev/null \
     || fail "doctor output unexpected: $DOCTOR"
 "$BLOOD_CLI" --home "$HOME1" governor snapshot > "$TMP/gov.json"
 printf '%s' "$(cat "$TMP/gov.json")" | jq -e '.policy.engine == "blood-policy" and .policy.healthy == true' >/dev/null \
     || fail "hope governor snapshot unexpected"
-pass "Blood CLI doctor + governor snapshot work against the coordinator with real Blood worker"
+pass "Blood CLI doctor reports toolchain versions/capabilities + governor snapshot with real Blood worker"
 
 # APK build
 WS_APK="$(copy_fixture rn-expo-app "$TMP/ws-apk")"

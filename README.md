@@ -155,11 +155,22 @@ hope benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|
                [--out DIR] [--dry-run]
 ```
 
+`hope doctor` connects, calls `hello`, `governor.snapshot` and `toolchain.report`;
+the `toolchain` object reports Android SDK/platform/build-tools, JDK version/
+major/jarsigner, Gradle and optional Flutter versions plus compatibility and
+missing items without installing or mutating toolchains.
+
 `governor set` updates runtime admission caps atomically (binary sizes such as
 `4GiB`, `512MiB`, plain bytes accepted) and preserves active reservations; an
 unsafe change that would revoke reservations is rejected by the coordinator
 (`HOPE_REQUEST_INVALID`, CLI exit 2). The update is runtime-only and is not
 persisted across coordinator restarts.
+
+`--mode` presets are implemented in coordinator scheduling: `eco` demotes
+effective priority one step and reserves a 10% memory margin on profile-backed
+demands; `balanced` is unchanged; `turbo` promotes effective priority one step
+without shrinking demand. All modes preserve the governor safety reserve and
+original session spec values remain in reports/receipts.
 `hope benchmark` invokes the reproducible harness in `benchmarks/harness.py`
 (see [`benchmarks/README.md`](benchmarks/README.md)); `--dry-run` prints the
 plan without toolchain access, and build/artifact failures return exit 4.
@@ -216,8 +227,12 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   bundling/Metro/Hermes and a real Flutter build are not verified; no Flutter
   SDK is installed in the smoke environment. AAB verification accepts
   `jarsigner -verify -strict` warning exits only when output confirms
-  `jar verified` and rejects unsigned entries/digest errors; bundletool
-  validation is not implemented.
+  `jar verified` and rejects unsigned entries/digest errors. APK verification
+  records application ID/version/ABI metadata via SDK `aapt2` and checks the
+  expected application ID; AAB `bundletool validate` runs when `HOPE_BUNDLETOOL`
+  (or `bundletool` on PATH) is configured, otherwise
+  `metadata.bundletool_validated` is absent/null and signature verification only
+  applies.
 - **Flutter adapter** builds release only (`flutter build apk|appbundle
   --release --no-pub`, optional `--flavor`); debug/profile variants and native
   Flutter-specific checks are not implemented. **Kotlin adapter** targets

@@ -52,7 +52,7 @@ Result:
 ```json
 {"server":"hope-coordinator","version":"0.1.0","protocol_version":1,
  "coordinator_pid":1234,"capabilities":["session.control","governor.snapshot",
- "governor.set","events.subscribe","report.get","policy.rust-fallback","policy.worker",
+ "governor.set","toolchain.report","events.subscribe","report.get","policy.rust-fallback","policy.worker",
  "adapter.rn-expo","adapter.flutter","adapter.kotlin","artifact.verify"],
  "policy":{"engine":"rust-fallback","healthy":true}}
 ```
@@ -190,6 +190,30 @@ cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes}, previous_generation,
 generation, memory_cap_bytes, cpu_cap_units, memory_capacity_bytes,
 cpu_capacity_units, disk_capacity_bytes, reserved_memory_bytes,
 reserved_cpu_units}`.
+
+### `toolchain.report`
+Params: none. Read-only toolchain probe used by `hope doctor`: inspects the
+coordinator's configured toolchain overrides and environment, runs only
+`java -version`, `gradle --version` and `flutter --version` when found, and
+never installs or mutates toolchains.
+
+Result:
+```json
+{"compatible":true,"android_build_ready":true,"gradle_cli_available":true,
+ "flutter_available":false,
+ "android_sdk":{"found":true,"path":"...","origin":"--android-sdk","platforms":["android-36"],
+   "build_tools":["36.0.0"],"apksigner":"...","compatible":true,"missing":[]},
+ "jdk":{"found":true,"home":"...","java":"...","version":"openjdk version ...",
+   "major":17,"jarsigner":"...","compatible":true,"missing":[]},
+ "gradle":{"found":true,"path":"...","version":"Gradle 8.14","compatible":true},
+ "flutter":{"found":false,"path":null,"version":null,"compatible":null},
+ "missing":[]}
+```
+`compatible`/`android_build_ready` require a compatible Android SDK
+(platform 36 + build-tools 36.0.0 + apksigner) and a compatible JDK 17+ with
+jarsigner. Gradle is informational because project wrappers remain
+authoritative; Flutter is optional P1. Missing/unreadable sensors report
+`found:false` with an explicit `missing` reason, never fabricated versions.
 
 ### `report.get`
 Params: optional `{"session_id":"..."}`.

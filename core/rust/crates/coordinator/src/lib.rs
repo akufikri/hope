@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod core;
+pub mod doctor;
 pub mod engine;
 pub mod ids;
 pub mod logs;

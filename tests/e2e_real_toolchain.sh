@@ -226,7 +226,7 @@ verify_json_success() { # verify_json_success <json> <out> <err> <adapter> <veri
 echo "==> starting real coordinator"
 start_coord || fail "real coordinator did not start"
 DOCTOR="$("$BLOOD_CLI" --home "$HOME_REAL" doctor)"
-printf '%s' "$DOCTOR" | jq -e '.ok == true and .hello.server == "hope-coordinator" and .hello.policy.engine == "blood-policy" and .hello.policy.healthy == true' >/dev/null \
+printf '%s' "$DOCTOR" | jq -e '.ok == true and .hello.server == "hope-coordinator" and .hello.policy.engine == "blood-policy" and .hello.policy.healthy == true and .toolchain.android_sdk.compatible == true and .toolchain.jdk.compatible == true and .toolchain.jdk.major >= 17' >/dev/null \
     || fail "doctor unexpected: $DOCTOR"
 printf '%s' "$DOCTOR" | jq -e '.hello.capabilities | (index("adapter.rn-expo") != null and index("adapter.flutter") != null and index("adapter.kotlin") != null and index("artifact.verify") != null)' >/dev/null \
     || fail "doctor hello missing adapter/verify capabilities: $DOCTOR"
@@ -245,6 +245,8 @@ set -e
 [ "$RC" -eq 0 ] || fail "Kotlin real APK build exit $RC: $(cat "$TMP/kt-apk.err")"
 KT_APK="$(verify_json_success "$TMP/kt-apk.json" "$TMP/kt-apk.json" "$TMP/kt-apk.err" "kotlin" "apksigner" "app/build/outputs/apk/release/app-release.apk")"
 [ "$(jq -r '.session.spec.task' "$TMP/kt-apk.json")" = "assembleRelease" ] || fail "Kotlin APK task unexpected"
+jq -e '[.events[] | select(.type == "artifact.verification")][-1].payload.artifacts[0].metadata.application_id == "com.hope.realkotlin" and (.metadata.signer_sha256 | length) >= 1' "$TMP/kt-apk.json" >/dev/null \
+    || fail "Kotlin APK metadata missing/wrong: $(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/kt-apk.json")"
 unzip -l "$KT_APK" > "$TMP/kt-apk-list.txt" 2>/dev/null || fail "cannot list Kotlin APK"
 grep -q 'classes.dex' "$TMP/kt-apk-list.txt" || fail "APK missing classes.dex"
 grep -q 'AndroidManifest.xml' "$TMP/kt-apk-list.txt" || fail "APK missing AndroidManifest.xml"

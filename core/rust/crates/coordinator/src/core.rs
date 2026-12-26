@@ -22,9 +22,9 @@ use hope_governor::{
 };
 use hope_ipc::protocol::{
     codes, METHOD_EVENTS_SUBSCRIBE, METHOD_GOVERNOR_SET, METHOD_GOVERNOR_SNAPSHOT, METHOD_HELLO,
-    METHOD_REPORT_GET,
-    METHOD_SESSION_CANCEL, METHOD_SESSION_LIST, METHOD_SESSION_PAUSE, METHOD_SESSION_RESUME,
-    METHOD_SESSION_STATUS, METHOD_SESSION_SUBMIT, PROTOCOL_VERSION,
+    METHOD_REPORT_GET, METHOD_SESSION_CANCEL, METHOD_SESSION_LIST, METHOD_SESSION_PAUSE,
+    METHOD_SESSION_RESUME, METHOD_SESSION_STATUS, METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT,
+    PROTOCOL_VERSION,
 };
 use hope_ipc::{Event, EventBus, EventFilter, Handler, HandlerOutcome, Request, RpcError, StreamReply};
 use hope_state::recovery::{reconcile_session_processes, ProcessReconciliation, RecoveryOptions};
@@ -628,6 +628,7 @@ impl Core {
                 "session.control",
                 "governor.snapshot",
                 "governor.set",
+                "toolchain.report",
                 "events.subscribe",
                 "report.get",
                 "policy.rust-fallback",
@@ -1455,6 +1456,7 @@ impl Core {
             METHOD_SESSION_CANCEL => HandlerOutcome::Reply(self.handle_cancel(&request)),
             METHOD_GOVERNOR_SNAPSHOT => HandlerOutcome::Reply(self.handle_governor_snapshot()),
             METHOD_GOVERNOR_SET => HandlerOutcome::Reply(self.handle_governor_set(&request)),
+            METHOD_TOOLCHAIN_REPORT => HandlerOutcome::Reply(Ok(crate::doctor::report(&self.toolchain))),
             METHOD_REPORT_GET => HandlerOutcome::Reply(self.handle_report_get(&request)),
             METHOD_EVENTS_SUBSCRIBE => HandlerOutcome::Stream(self.handle_subscribe(&request)),
             other => HandlerOutcome::Reply(Err(RpcError::new(

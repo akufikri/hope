@@ -321,19 +321,65 @@ impl Engine {
 
 // ---- scheduler ----
 
-fn priority_rank(session: &SessionRecord) -> u8 {
-    match session
-        .spec
-        .get("priority")
-        .and_then(|v| v.as_str())
-        .unwrap_or("normal")
-    {
+fn base_priority_rank(priority: &str) -> u8 {
+    match priority {
         "critical" => 4,
         "high" => 3,
         "normal" => 2,
         "low" => 1,
         _ => 2,
     }
+}
+
+/// Effective mode preset (`docs/CLI-SPEC.md`): all preserve the safety reserve.
+/// Eco demotes scheduling priority one step and reserves a 10% memory margin;
+/// balanced is unchanged; turbo promotes scheduling priority one step without
+/// shrinking the demand estimate.
+fn mode_of(spec: &Value) -> &str {
+    match spec.get("mode").and_then(|v| v.as_str()) {
+        Some("eco") => "eco",
+        Some("turbo") => "turbo",
+        _ => "balanced",
+    }
+}
+
+fn mode_priority_shift(mode: &str) -> i32 {
+    match mode {
+        "eco" => -1,
+        "turbo" => 1,
+        _ => 0,
+    }
+}
+
+fn effective_priority(priority: &str, mode: &str) -> &'static str {
+    let rank = (base_priority_rank(priority) as i32 + mode_priority_shift(mode)).clamp(1, 4);
+    match rank {
+        4 => "critical",
+        3 => "high",
+        2 => "normal",
+        _ => "low",
+    }
+}
+
+fn effective_session_priority(session: &SessionRecord) -> &'static str {
+    let priority = session
+        .spec
+        .get("priority")
+        .and_then(|v| v.as_str())
+        .unwrap_or("normal");
+    effective_priority(priority, mode_of(&session.spec))
+}
+
+fn mode_memory_margin(mode: &str, memory_bytes: u64) -> u64 {
+    if mode == "eco" {
+        memory_bytes.saturating_add((memory_bytes as u128 * 10 / 100) as u64)
+    } else {
+        memory_bytes
+    }
+}
+
+fn priority_rank(session: &SessionRecord) -> u8 {
+    base_priority_rank(effective_session_priority(session))
 }
 
 fn list_queued_sorted(core: &Core) -> Result<Vec<SessionRecord>, StateError> {
@@ -360,12 +406,8 @@ fn build_candidates(
     let unknown_memory = unknown_build_memory_bytes(snapshot);
     let mut candidates = Vec::with_capacity(queued.len());
     for session in queued {
-        let priority = session
-            .spec
-            .get("priority")
-            .and_then(|v| v.as_str())
-            .unwrap_or("normal")
-            .to_string();
+        let mode = mode_of(&session.spec);
+        let priority = effective_session_priority(session).to_string();
         let fingerprint = session
             .spec
             .get("profile_fingerprint")
@@ -378,7 +420,7 @@ fn build_candidates(
         };
         let (memory_bytes, profile_known) = match profile {
             Some(p) if p.peak_estimate > 0 => (
-                p.peak_estimate.max(MIN_PROFILE_MEMORY_BYTES),
+                mode_memory_margin(mode, p.peak_estimate.max(MIN_PROFILE_MEMORY_BYTES)),
                 true,
             ),
             _ => (unknown_memory, false),
@@ -763,6 +805,9 @@ fn verification_config_for(core: &Core, plan: &BuildPlan) -> VerificationConfig 
             .or_else(|| plan.toolchain.jarsigner.clone()),
         android_sdk: Some(plan.toolchain.android_sdk.clone()),
         jdk_home: plan.toolchain.java_home.clone(),
+        aapt2: None,
+        bundletool: None,
+        expected_application_id: plan.application_id.clone(),
         timeout: core.verification_timeout(),
     }
 }
@@ -1450,6 +1495,7 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                         "verifier": v.verifier,
                         "verifier_path": v.verifier_path.display().to_string(),
                         "output_excerpt": v.output_excerpt,
+                        "metadata": v.metadata,
                     })
                 })
                 .collect();
@@ -1585,5 +1631,26 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 cleanup: None,
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mode_presets_shift_priority_and_eco_adds_margin() {
+        assert_eq!(effective_priority("normal", "eco"), "low");
+        assert_eq!(effective_priority("low", "eco"), "low");
+        assert_eq!(effective_priority("critical", "eco"), "high");
+        assert_eq!(effective_priority("normal", "balanced"), "normal");
+        assert_eq!(effective_priority("high", "turbo"), "critical");
+        assert_eq!(effective_priority("critical", "turbo"), "critical");
+        assert_eq!(mode_memory_margin("eco", 1000), 1100);
+        assert_eq!(mode_memory_margin("balanced", 1000), 1000);
+        assert_eq!(mode_memory_margin("turbo", 1000), 1000);
+        let _ = json!({});
     }
 }
