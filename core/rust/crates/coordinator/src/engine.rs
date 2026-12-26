@@ -1440,6 +1440,19 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 _ => {}
             }
         }
+        // Sample before reaping: fast fake toolchains can exit between
+        // try_wait() and the first RSS probe, which would report a fake zero.
+        let now_inst = Instant::now();
+        let do_sample = last_rss_sample
+            .map(|t| now_inst.duration_since(t) >= Duration::from_millis(100))
+            .unwrap_or(true);
+        if do_sample {
+            last_rss_sample = Some(now_inst);
+            let rss = sample_tree_rss(pid, pgid);
+            if rss > peak_rss {
+                peak_rss = rss;
+            }
+        }
         match process.try_wait() {
             Ok(Some(info)) => {
                 exit_info = Some(info);
@@ -1450,17 +1463,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 core.append_log(session_id, &format!("wait error: {err}"));
                 cancel_mode = true;
                 break;
-            }
-        }
-        let now_inst = Instant::now();
-        let do_sample = last_rss_sample
-            .map(|t| now_inst.duration_since(t) >= Duration::from_millis(100))
-            .unwrap_or(true);
-        if do_sample {
-            last_rss_sample = Some(now_inst);
-            let rss = sample_tree_rss(pid, pgid);
-            if rss > peak_rss {
-                peak_rss = rss;
             }
         }
         poll_count += 1;
