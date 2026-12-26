@@ -244,6 +244,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hope-top"
+version = "0.1.0"
+dependencies = [
+ "hope-ipc",
+ "libc",
+ "opentui",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -294,6 +304,24 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "opentui"
+version = "0.9.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8fdb610b5c425c1332ddf24d6b00a45298ec836697b60806db16a57b130e22"
+dependencies = [
+ "libc",
+ "opentui-sys",
+ "unicode-segmentation",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "opentui-sys"
+version = "0.9.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b565ab1572985c135937c225450ba08de2dea70049be2853d9a0c12214bcc011"
 
 [[package]]
 name = "pin-project-lite"
@@ -468,6 +496,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "vcpkg"
