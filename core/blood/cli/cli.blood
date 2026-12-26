@@ -87,6 +87,8 @@ pub enum Command {
     }
     Benchmark { args: BenchmarkArgs }
     Top { args: TopArgs }
+    CacheStats
+    CacheClear
     Unsupported { name: str, reason: str }
 }
 
@@ -96,7 +98,7 @@ pub struct Parsed {
 }
 
 pub fn usage_text() -> str {
-    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top [--refresh-ms N] [--once] [--no-color]\n"
+    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top [--refresh-ms N] [--once] [--no-color]\n  cache stats|clear\n"
 }
 
 priv fn usage(message: str) -> CliError {
@@ -573,6 +575,12 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
         }
     } else if cmd == "top" {
         Command.Top { args: parse_top(parts, 1)? }
+    } else if cmd == "cache" {
+        if parts.len() != 2 { fail usage("cache requires stats or clear") }
+        let sub: str = parts[1].clone()
+        if sub == "stats" { Command.CacheStats }
+        else if sub == "clear" { Command.CacheClear }
+        else { fail usage("unknown cache subcommand ${sub}") }
     } else if cmd == "benchmark" {
         Command.Benchmark { args: parse_benchmark(parts, 1)? }
     } else {

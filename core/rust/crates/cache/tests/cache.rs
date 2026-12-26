@@ -406,3 +406,26 @@ fn enforce_capacity_uses_configured_max_bytes() {
     assert_eq!(report.bytes_freed, 200);
     let _: Value = json!({});
 }
+
+
+#[test]
+fn clear_removes_unleased_entries_and_preserves_active_leases() {
+    let (_dir, _journal, cache, sid) = setup(4096);
+    let keep = derive_key(&json!({"clear": "leased"}));
+    let remove = derive_key(&json!({"clear": "free"}));
+    cache.put_bytes(&keep, b"leased", 1).unwrap();
+    cache.put_bytes(&remove, b"free!", 2).unwrap();
+    cache.acquire_lease(&keep, &sid, 60_000, 10).unwrap();
+    let report = cache.clear(20).unwrap();
+    assert_eq!(report.evicted, vec![remove.clone()]);
+    assert_eq!(report.skipped_leased, vec![keep.clone()]);
+    assert_eq!(report.entries_before, 2);
+    assert_eq!(report.entries_after, 1);
+    assert_eq!(report.bytes_freed, 5);
+    assert!(cache.get_bytes(&remove, 30).unwrap().is_none());
+    assert_eq!(cache.get_bytes(&keep, 30).unwrap().unwrap(), b"leased");
+    cache.release_lease(&keep, &sid).unwrap();
+    let report2 = cache.clear(40).unwrap();
+    assert_eq!(report2.evicted, vec![keep]);
+    assert_eq!(cache.stats().unwrap().entries, 0);
+}

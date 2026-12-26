@@ -23,6 +23,7 @@ pub const DEFAULT_POLICY_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_LOG_MAX_LINES: u64 = 400;
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_CACHE_MAX_MB: u64 = 0;
 
 pub const USAGE: &str = "\
 hope-coordinator — local per-user build orchestration core
@@ -58,6 +59,8 @@ OPTIONS:
     --verification-timeout-ms MS   Per-verifier (apksigner/jarsigner) timeout (default: 30000)
     --log-max-lines N              Bounded build log lines kept per session (default: 400)
     --log-max-bytes N              Bounded build log bytes kept per session (default: 65536)
+    --cache-max-mb MB              Verified-artifact cache budget; 0 disables (default: 0)
+    --cache-dir PATH               Cache directory (default: <state>/cache when enabled)
     -h, --help                     Print this help
     -V, --version                  Print version
 
@@ -95,6 +98,8 @@ pub struct CliConfig {
     pub verification_timeout: Duration,
     pub log_max_lines: usize,
     pub log_max_bytes: usize,
+    pub cache_max_bytes: u64,
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +156,8 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
     let mut verification_timeout_ms = DEFAULT_VERIFICATION_TIMEOUT_MS;
     let mut log_max_lines = DEFAULT_LOG_MAX_LINES;
     let mut log_max_bytes = DEFAULT_LOG_MAX_BYTES;
+    let mut cache_max_mb = DEFAULT_CACHE_MAX_MB;
+    let mut cache_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -216,6 +223,14 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
                 }
                 log_max_bytes = v;
             }
+            "--cache-max-mb" => {
+                let v = parse_u64(&next(arg)?, arg)?;
+                if v > 65_536 {
+                    return Err("--cache-max-mb must be 0..=65536".to_string());
+                }
+                cache_max_mb = v;
+            }
+            "--cache-dir" => cache_dir = Some(PathBuf::from(next(arg)?)),
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -256,6 +271,8 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
         verification_timeout: Duration::from_millis(verification_timeout_ms.max(1)),
         log_max_lines: log_max_lines as usize,
         log_max_bytes: log_max_bytes as usize,
+        cache_max_bytes: cache_max_mb.saturating_mul(1024 * 1024),
+        cache_dir: cache_dir.map(|p| std::path::absolute(&p).unwrap_or(p)),
     };
     Ok((CliAction::Run, Some(config)))
 }
@@ -291,6 +308,8 @@ pub struct ResolvedConfig {
     pub verification_timeout: Duration,
     pub log_max_lines: usize,
     pub log_max_bytes: usize,
+    pub cache_max_bytes: u64,
+    pub cache_dir: PathBuf,
 }
 
 impl CliConfig {
@@ -315,6 +334,7 @@ impl CliConfig {
         };
         let lock_path = run_dir.join("coordinator.lock");
         let journal_path = state_dir.join("journal.db");
+        let cache_dir = self.cache_dir.unwrap_or_else(|| state_dir.join("cache"));
         Ok(ResolvedConfig {
             home,
             run_dir,
@@ -345,6 +365,8 @@ impl CliConfig {
             verification_timeout: self.verification_timeout,
             log_max_lines: self.log_max_lines,
             log_max_bytes: self.log_max_bytes,
+            cache_max_bytes: self.cache_max_bytes,
+            cache_dir,
         })
     }
 
@@ -423,6 +445,8 @@ mod tests {
         assert_eq!(cfg.disk_reserve_bytes, 512 * 1024 * 1024);
         assert_eq!(cfg.memory_cap_bytes, None);
         assert_eq!(cfg.event_bus_capacity, 64);
+        assert_eq!(cfg.cache_max_bytes, 0);
+        assert_eq!(cfg.cache_dir, None);
 
         let (_, cfg) = parse_args(&args(&[
             "--home",
@@ -437,6 +461,10 @@ mod tests {
             "6",
             "--telemetry-interval-ms",
             "0",
+            "--cache-max-mb",
+            "64",
+            "--cache-dir",
+            "/tmp/hope-cache",
         ]))
         .unwrap();
         let cfg = cfg.unwrap();
@@ -445,6 +473,8 @@ mod tests {
         assert_eq!(cfg.memory_cap_bytes, Some(4096 * 1024 * 1024));
         assert_eq!(cfg.cpu_cap_units, Some(6));
         assert_eq!(cfg.telemetry_interval, Duration::from_millis(0));
+        assert_eq!(cfg.cache_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.cache_dir, Some(PathBuf::from("/tmp/hope-cache")));
     }
 
     #[test]
@@ -455,6 +485,8 @@ mod tests {
         assert!(parse_args(&args(&["--idle-grace-ms"])).is_err());
         assert!(parse_args(&args(&["--idle-grace-ms", "abc"])).is_err());
         assert!(parse_args(&args(&["--events-bus-capacity", "0"])).is_err());
+        assert!(parse_args(&args(&["--cache-max-mb", "65537"])).is_err());
+        assert!(parse_args(&args(&["--cache-max-mb", "zero"])).is_err());
     }
 
     #[test]

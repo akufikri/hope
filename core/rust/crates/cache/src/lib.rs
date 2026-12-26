@@ -548,6 +548,51 @@ impl Cache {
         Ok(report)
     }
 
+    /// Removes every unleased entry regardless of system pressure. Active
+    /// leases are preserved and reported in `skipped_leased`; stale metadata
+    /// rows and orphan staging files are cleaned by `recover_staging` separately.
+    pub fn clear(&self, now_ms: u64) -> Result<EvictionReport, CacheError> {
+        let entries = self.journal.list_cache_entries()?;
+        let bytes_before: u64 = entries.iter().map(|e| e.size).sum();
+        let expired_leases_purged = self.journal.purge_expired_leases(now_ms)?;
+        let mut report = EvictionReport {
+            pressure_refused: false,
+            entries_before: entries.len() as u64,
+            entries_after: 0,
+            bytes_before,
+            bytes_after: bytes_before,
+            bytes_freed: 0,
+            evicted: Vec::new(),
+            skipped_leased: Vec::new(),
+            expired_leases_purged,
+        };
+        for entry in entries {
+            if self.journal.key_has_active_lease(&entry.key, now_ms)? {
+                report.skipped_leased.push(entry.key);
+                continue;
+            }
+            let lock = self.lock_for(&entry.key);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.journal.key_has_active_lease(&entry.key, now_ms)? {
+                report.skipped_leased.push(entry.key);
+                continue;
+            }
+            let path = self.object_path(&entry.key);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CacheError::io(&path, e)),
+            }
+            self.journal.delete_cache_entry(&entry.key)?;
+            report.evicted.push(entry.key);
+        }
+        let remaining = self.journal.list_cache_entries()?;
+        report.entries_after = remaining.len() as u64;
+        report.bytes_after = remaining.iter().map(|e| e.size).sum();
+        report.bytes_freed = bytes_before.saturating_sub(report.bytes_after);
+        Ok(report)
+    }
+
     /// Runs LRU eviction toward this cache's configured `max_bytes`.
     pub fn enforce_capacity(
         &self,

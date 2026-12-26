@@ -250,6 +250,11 @@ test "sessions report and governor commands parse" {
     assert parse_err(args(["benchmark", "--bogus"])).contains("unknown benchmark option")
     assert parse_err(args(["benchmark", "extra"])).contains("unexpected argument")
     assert parse_err(args(["benchmark", "--out", "bad\npath"])).contains("invalid --out")
+    assert parse_args(args(["cache", "stats"]))?.command is .CacheStats
+    assert parse_args(args(["cache", "clear"]))?.command is .CacheClear
+    assert parse_err(args(["cache"])).contains("requires stats or clear")
+    assert parse_err(args(["cache", "bogus"])).contains("unknown cache subcommand")
+    assert parse_err(args(["cache", "stats", "extra"])).contains("requires stats or clear")
     assert parse_err(args(["bogus"])).contains("unknown command")
     assert parse_err(args([])).contains("missing command")
 }

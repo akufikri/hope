@@ -228,6 +228,10 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
   codes through (2 usage, 3 environment, 4 build/artifact failure). `--dry-run`
   prints the benchmark plan without SDK/Gradle access. See
   `benchmarks/README.md`.
+- `cache stats` / `cache clear` call `cache.stats` / `cache.clear` and print
+  JSON; the cache is enabled only when the coordinator starts with
+  `--cache-max-mb N > 0` (default disabled) and stores verified artifact bytes
+  keyed by declared inputs without bypassing Gradle.
 - `top [--refresh-ms N] [--once] [--no-color]` launches the Rust `hope-top`
   binary with inherited stdio (lookup: `HOPE_TOP_BIN`, repo target builds,
   `PATH`); it displays live coordinator state, supports keyboard navigation and

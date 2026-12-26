@@ -52,7 +52,7 @@ Result:
 ```json
 {"server":"hope-coordinator","version":"0.1.0","protocol_version":1,
  "coordinator_pid":1234,"capabilities":["session.control","governor.snapshot",
- "governor.set","toolchain.report","events.subscribe","report.get","policy.rust-fallback","policy.worker",
+ "governor.set","toolchain.report","cache.stats","cache.clear","events.subscribe","report.get","policy.rust-fallback","policy.worker",
  "adapter.rn-expo","adapter.flutter","adapter.kotlin","artifact.verify"],
  "policy":{"engine":"rust-fallback","healthy":true}}
 ```
@@ -215,6 +215,19 @@ jarsigner. Gradle is informational because project wrappers remain
 authoritative; Flutter is optional P1. Missing/unreadable sensors report
 `found:false` with an explicit `missing` reason, never fabricated versions.
 
+### `cache.stats`
+Params: none. Result: `{"enabled":bool,"entries":u64,"total_bytes":u64,
+"max_bytes":u64,"root":string|null}` (plus `error` if enabled metadata read
+failed). Disabled cache reports `enabled:false` with zero counters; unknown
+values are never fabricated.
+
+### `cache.clear`
+Params: none. Removes every unleased cache entry regardless of system pressure;
+active leases are preserved and returned in `skipped_leased`. Result:
+`{"enabled":bool,"cleared":bool,"entries_removed":N,"bytes_freed":N,
+"skipped_leased":[keys],"stats":cache.stats-result}`. A disabled cache returns
+`cleared:false` without error.
+
 ### `report.get`
 Params: optional `{"session_id":"..."}`.
 - With session id: `{"kind":"session","generated_at":ms,"session":SessionView,
@@ -265,6 +278,10 @@ Result:
   `changed`, `unknown`, `signals`, `generation`).
 - `governor.policy_changed` — emitted when `governor.set` changes the runtime policy
   config; payload documented above.
+- `cache.artifact` — emitted after a successful verified build when cache is
+  enabled; payload `{key, hit, stored, tampered, size_bytes, max_bytes,
+  evicted_entries, eviction_refused_by_pressure}`. The cache never bypasses
+  Gradle execution; see `core/rust/crates/cache/README.md`.
 - `policy.worker_ready` / `policy.worker_failed` / `policy.fallback_activated` — policy worker
   lifecycle (`worker`, `attempt`, `max_retries`, `reason`).
 - `policy.proposal_applied` — emitted after a proposal from the policy worker (or Rust fallback or

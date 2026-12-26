@@ -23,9 +23,11 @@ hope-governor = { path = "../governor" }
 hope-state = { path = "../state" }
 hope-adapters = { path = "../adapters" }
 hope-artifact = { path = "../artifact" }
+hope-cache = { path = "../cache" }
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+blake3 = "=1.8.9"
 
 [dev-dependencies]
 tempfile.workspace = true
