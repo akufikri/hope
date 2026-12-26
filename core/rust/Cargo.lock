@@ -179,8 +179,10 @@ dependencies = [
 name = "hope-coordinator"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "hope-adapters",
  "hope-artifact",
+ "hope-cache",
  "hope-governor",
  "hope-ipc",
  "hope-process",
