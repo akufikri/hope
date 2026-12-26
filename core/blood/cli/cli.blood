@@ -51,6 +51,12 @@ pub struct BuildArgs {
     pub workspace: Option<str>
 }
 
+pub struct TopArgs {
+    pub refresh_ms: u64
+    pub once: bool
+    pub no_color: bool
+}
+
 pub struct BenchmarkArgs {
     pub baseline: str
     pub workload: str
@@ -80,6 +86,7 @@ pub enum Command {
         disk_reserve_bytes: Option<u64>
     }
     Benchmark { args: BenchmarkArgs }
+    Top { args: TopArgs }
     Unsupported { name: str, reason: str }
 }
 
@@ -89,7 +96,7 @@ pub struct Parsed {
 }
 
 pub fn usage_text() -> str {
-    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n"
+    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top [--refresh-ms N] [--once] [--no-color]\n"
 }
 
 priv fn usage(message: str) -> CliError {
@@ -341,6 +348,42 @@ priv fn parse_governor_set(args: Vec<str>, start: u64) -> Command fails { CliErr
     Command.GovernorSet { max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes }
 }
 
+priv fn parse_top(args: Vec<str>, start: u64) -> TopArgs fails { CliError } {
+    let refresh_ms: u64 = 1000
+    let once: bool = false
+    let no_color: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--once" {
+            once = true
+        } else if arg == "--no-color" {
+            no_color = true
+        } else if arg == "--refresh-ms" || arg.starts_with("--refresh-ms=") {
+            let raw: str = if arg.starts_with("--refresh-ms=") {
+                arg["--refresh-ms=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--refresh-ms")?
+                i = next
+                v
+            }
+            let n: u64 = try { std.text.parse_u64(raw.clone())? } catch {
+                std.Malformed { .. } => fail usage("--refresh-ms must be an integer 100..=10000"),
+                std.Overflow { .. } => fail usage("--refresh-ms is too large"),
+            }
+            if n < 100u64 || n > 10_000u64 { fail usage("--refresh-ms must be 100..=10000") }
+            refresh_ms = n
+            if arg == "--refresh-ms" { continue }
+        } else if arg.starts_with("-") {
+            fail usage("unknown top option ${arg}")
+        } else {
+            fail usage("unexpected argument ${arg}")
+        }
+        i += 1
+    }
+    TopArgs { refresh_ms, once, no_color }
+}
+
 fn parse_benchmark(args: Vec<str>, start: u64) -> BenchmarkArgs fails { CliError } {
     let baseline: str = "optimized-gradle".clone()
     let workload: str = "two-warm-rn".clone()
@@ -529,10 +572,7 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
             fail usage("unknown governor subcommand ${sub}")
         }
     } else if cmd == "top" {
-        Command.Unsupported {
-            name: "top".clone(),
-            reason: "hope top (P1 interactive TUI) is not implemented",
-        }
+        Command.Top { args: parse_top(parts, 1)? }
     } else if cmd == "benchmark" {
         Command.Benchmark { args: parse_benchmark(parts, 1)? }
     } else {

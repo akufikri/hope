@@ -174,6 +174,63 @@ priv fn find_benchmark_harness() -> Option<str> needs { std.sys.Fs, std.sys.Env 
     .None
 }
 
+priv fn top_bin_candidate(path: str) -> bool needs { std.sys.Fs } {
+    harness_exists(path)
+}
+
+priv fn find_top_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOPE_TOP_BIN") {
+        .Some(p) => if top_bin_candidate(p.clone()) { return .Some(p) },
+        .None => (),
+    }
+    for candidate in ["core/rust/target/debug/hope-top", "core/rust/target/release/hope-top", "hope-top"] {
+        let c: str = candidate.clone()
+        if top_bin_candidate(c.clone()) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn cmd_top(g: GlobalOpts, args: TopArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { CliError } {
+    let bin: str = find_top_bin() ?? "hope-top"
+    let cmd: std.sys.Command = std.sys.command(bin)
+    match g.home {
+        .Some(h) => {
+            std.sys.arg(mut cmd, "--home")
+            std.sys.arg(mut cmd, h)
+        },
+        .None => (),
+    }
+    match g.socket {
+        .Some(s) => {
+            std.sys.arg(mut cmd, "--socket")
+            std.sys.arg(mut cmd, s)
+        },
+        .None => (),
+    }
+    std.sys.arg(mut cmd, "--refresh-ms")
+    std.sys.arg(mut cmd, u64_text(args.refresh_ms))
+    if args.once { std.sys.arg(mut cmd, "--once") }
+    if args.no_color { std.sys.arg(mut cmd, "--no-color") }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, path } => fail .Environment { message: "cannot start hope-top (${bin}): ${kind} ${path}; install hope-top on PATH, build core/rust, or set HOPE_TOP_BIN" },
+    }
+    let exit: std.sys.Exit = try { std.sys.IoChild.wait(child)? } catch {
+        std.sys.IoError { .. } => fail .Coordinator { message: "hope-top wait failed" },
+    }
+    match exit {
+        .Code { code } => code,
+        .Signal { .. } => EXIT_COORDINATOR,
+        .Unknown => EXIT_COORDINATOR,
+    }
+}
+
 priv fn u64_text(n: u64) -> str {
     let s: str = ""
     s.push_u64(n)
@@ -354,6 +411,7 @@ pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys
             cmd_simple(global, "governor.set", params.finish())?
         },
         .Benchmark { args } => cmd_benchmark(args)?,
+        .Top { args } => cmd_top(global, args)?,
     }
 }
 
