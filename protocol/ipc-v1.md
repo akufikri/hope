@@ -52,7 +52,7 @@ Result:
 ```json
 {"server":"hope-coordinator","version":"0.1.0","protocol_version":1,
  "coordinator_pid":1234,"capabilities":["session.control","governor.snapshot",
- "governor.set","toolchain.report","cache.stats","cache.clear","events.subscribe","report.get","policy.rust-fallback","policy.worker",
+ "governor.set","toolchain.report","cache.stats","cache.clear","events.subscribe","project.plan","artifact.verify","report.get","policy.rust-fallback","policy.worker",
  "adapter.rn-expo","adapter.flutter","adapter.kotlin","artifact.verify"],
  "policy":{"engine":"rust-fallback","healthy":true}}
 ```
@@ -74,6 +74,10 @@ Params:
   in `package.json`; `flutter`/`kotlin` require their project markers. Auto-detection of multiple
   project markers requires explicit selection.
 - `mode` (optional label), `toolchain_fingerprint` (optional label).
+- `auto_cancel_on_critical` (optional boolean): opt-in for the coordinator's
+  Critical-pressure low-priority auto-cancel policy (requires coordinator
+  `--critical-autocancel-grace-ms > 0`; stored as spec flag; never opts in
+  normal/high sessions).
 
 Validation performed before any session is created:
 1. Params and workspace path/access checks (`HOPE_REQUEST_INVALID`, `HOPE_UNSUPPORTED_PROJECT`).
@@ -274,6 +278,10 @@ Result:
 - `artifact.discovery` — build produced no artifact (`{found:0, output_dir}`).
 - `artifact.verification` — `{verified:true, artifacts:[{path, kind, size, verifier,
   verifier_path, output_excerpt}]}` or `{verified:false, code, message, artifacts:[paths]}`.
+- `session.auto_cancel_requested` — `{reason:"pressure_autocancel", priority:"low",
+  grace_ms, pressure:"critical"}` emitted when the opt-in policy requests cancellation.
+- `governor.pressure_autocancel` — `{reason, grace_ms, sessions:[...]}` global summary
+  emitted once per scheduler pass that requested auto-cancel.
 - `governor.pressure_changed` — serialized `PressureUpdate` (`state`, `previous`, `raw`,
   `changed`, `unknown`, `signals`, `generation`).
 - `governor.policy_changed` — emitted when `governor.set` changes the runtime policy
@@ -300,3 +308,17 @@ Result:
 `HOPE_BUDGET_INSUFFICIENT`, `HOPE_PRESSURE_WAIT`, `HOPE_STALE_SNAPSHOT`, `HOPE_CAPACITY_UNKNOWN`,
 `HOPE_POLICY_UNAVAILABLE`, `HOPE_BUILD_FAILED`, `HOPE_VERIFY_FAILED`, `HOPE_CANCELLED`,
 `HOPE_INTERNAL`.
+
+
+## Project plan and artifact verify (v1 extensions)
+
+`project.plan` accepts `{ "workspace": "/abs/project", "artifact": "apk"|"aab",
+"variant"?: "release", "flavor"?: "prod", "framework"?: "expo" }` and returns
+`{ "kind":"plan", "project": {...}, "plan": {...} }` using the exact same
+adapter detection and toolchain resolution as `session.submit`; it creates no
+session and performs no build.
+
+`artifact.verify` accepts `{ "path": "/abs/file.apk"|".aab" }` and verifies it
+with the configured official verifier (`apksigner`/`jarsigner`). It returns
+`{"verified":true,"artifact":{...}}` or `HOPE_TOOLCHAIN_MISSING` /
+`HOPE_VERIFY_FAILED`.

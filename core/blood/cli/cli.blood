@@ -49,6 +49,22 @@ pub struct BuildArgs {
     pub mode: str
     pub priority: str
     pub workspace: Option<str>
+    pub auto_cancel_on_critical: bool
+}
+
+pub struct PlanArgs {
+    pub artifact: str
+    pub variant: Option<str>
+    pub flavor: Option<str>
+    pub framework: Option<str>
+    pub workspace: Option<str>
+    pub explain: bool
+}
+
+pub struct LogsArgs {
+    pub session: Option<str>
+    pub tail: Option<u64>
+    pub follow: bool
 }
 
 pub struct TopArgs {
@@ -72,19 +88,38 @@ pub enum Command {
     Help
     Version
     Doctor
+    Info
+    Status
+    Analyze { workspace: Option<str>, framework: Option<str> }
+    Plan { args: PlanArgs }
     Build { args: BuildArgs }
     SessionsList
+    SessionsInspect { id: str }
+    SessionsWait { id: str }
     SessionsPause { id: str }
     SessionsResume { id: str }
     SessionsCancel { id: str }
     Report { id: str, format: str }
     GovernorSnapshot
     GovernorSet {
-        max_memory_bytes: Option<u64>
-        cpu_cap_units: Option<u64>
-        safety_reserve_bytes: Option<u64>
+        max_memory_bytes: Option<u64>,
+        cpu_cap_units: Option<u64>,
+        safety_reserve_bytes: Option<u64>,
         disk_reserve_bytes: Option<u64>
     }
+    SchedulerStatus
+    SchedulerQueue
+    SchedulerInspect { id: str }
+    Logs { args: LogsArgs }
+    ToolchainReport { subject: Option<str> }
+    HardwareSnapshot { view: str }
+    DaemonPing
+    DaemonStatus
+    DaemonInspect
+    DaemonStart
+    DaemonStop
+    DaemonRestart
+    Verify { path: str }
     Benchmark { args: BenchmarkArgs }
     Top { args: TopArgs }
     CacheStats
@@ -98,7 +133,7 @@ pub struct Parsed {
 }
 
 pub fn usage_text() -> str {
-    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top [--refresh-ms N] [--once] [--no-color]\n  cache stats|clear\n"
+    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  info\n  status\n  analyze [--workspace PATH] [--framework NAME]\n  plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--framework NAME] [--workspace PATH] [--explain]\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH] [--auto-cancel-on-critical]\n  sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot|status|pressure\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  scheduler status|queue|inspect ID|explain ID\n  logs [--session ID] [--tail N] [--follow]\n  toolchain list|detect|check [inspect NAME]\n  hardware info|capabilities|pressure\n  daemon start|stop|restart|status|inspect|ping\n  verify PATH\n  artifacts verify PATH\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top|tui|monitor [--refresh-ms N] [--once] [--no-color]\n  cache stats|clear\n"
 }
 
 priv fn usage(message: str) -> CliError {
@@ -134,6 +169,7 @@ priv fn parse_build(args: Vec<str>, start: u64) -> BuildArgs fails { CliError } 
     let mode: str = "balanced".clone()
     let priority: str = "normal".clone()
     let workspace: Option<str> = .None
+    let auto_cancel_on_critical: bool = false
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i].clone()
@@ -181,13 +217,136 @@ priv fn parse_build(args: Vec<str>, start: u64) -> BuildArgs fails { CliError } 
             if has_control(v) { fail usage("invalid --workspace value") }
             workspace = .Some(v)
             i = next
+        } else if arg == "--auto-cancel-on-critical" {
+            auto_cancel_on_critical = true
+            i += 1
         } else if arg.starts_with("-") {
             fail usage("unknown build option ${arg}")
         } else {
             fail usage("unexpected argument ${arg}")
         }
     }
-    BuildArgs { artifact, variant, flavor, mode, priority, workspace }
+    BuildArgs { artifact, variant, flavor, mode, priority, workspace, auto_cancel_on_critical }
+}
+
+priv fn parse_plan(args: Vec<str>, start: u64) -> Command fails { CliError } {
+    let artifact: str = "apk".clone()
+    let saw_art: bool = false
+    let variant: Option<str> = .None
+    let flavor: Option<str> = .None
+    let framework: Option<str> = .None
+    let workspace: Option<str> = .None
+    let explain: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if is_secret_flag(arg) {
+            fail usage("signing secrets are not accepted as command-line arguments")
+        }
+        if arg == "--apk" {
+            if saw_art && artifact != "apk" { fail usage("only one of --apk or --aab may be given") }
+            artifact = "apk".clone(); saw_art = true; i += 1
+        } else if arg == "--aab" {
+            if saw_art && artifact != "aab" { fail usage("only one of --apk or --aab may be given") }
+            artifact = "aab".clone(); saw_art = true; i += 1
+        } else if arg == "--debug" {
+            variant = .Some("debug".clone()); i += 1
+        } else if arg == "--release" {
+            variant = .Some("release".clone()); i += 1
+        } else if arg == "--variant" {
+            let (v, next) = next_value(args, i, "--variant")?
+            if v.len() > 256 || has_control(v) { fail usage("invalid --variant value") }
+            variant = .Some(v); i = next
+        } else if arg == "--flavor" {
+            let (v, next) = next_value(args, i, "--flavor")?
+            if v.len() > 256 || has_control(v) { fail usage("invalid --flavor value") }
+            flavor = .Some(v); i = next
+        } else if arg == "--framework" {
+            let (v, next) = next_value(args, i, "--framework")?
+            if v.len() > 256 || has_control(v) { fail usage("invalid --framework value") }
+            framework = .Some(v); i = next
+        } else if arg == "--workspace" || arg == "--project" {
+            let (v, next) = next_value(args, i, arg)?
+            if has_control(v) { fail usage("invalid --workspace value") }
+            workspace = .Some(v); i = next
+        } else if arg == "--json" {
+            i += 1
+        } else if arg == "--explain" {
+            explain = true; i += 1
+        } else if arg.starts_with("-") {
+            fail usage("unknown plan option ${arg}")
+        } else {
+            fail usage("unexpected argument ${arg}")
+        }
+    }
+    Command.Plan { args: PlanArgs { artifact, variant, flavor, framework, workspace, explain } }
+}
+
+priv fn parse_context_opts(args: Vec<str>, start: u64, what: str) -> (Option<str>, Option<str>) fails { CliError } {
+    let workspace: Option<str> = .None
+    let framework: Option<str> = .None
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--workspace" || arg == "--project" {
+            let (v, next) = next_value(args, i, arg)?
+            if has_control(v) { fail usage("invalid --workspace value") }
+            workspace = .Some(v); i = next
+        } else if arg == "--framework" {
+            let (v, next) = next_value(args, i, "--framework")?
+            if v.len() > 256 || has_control(v) { fail usage("invalid --framework value") }
+            framework = .Some(v); i = next
+        } else if arg.starts_with("-") {
+            fail usage("unknown ${what} option ${arg}")
+        } else {
+            fail usage("unexpected argument ${arg}")
+        }
+    }
+    (workspace, framework)
+}
+
+priv fn parse_logs(args: Vec<str>, start: u64) -> Command fails { CliError } {
+    let session: Option<str> = .None
+    let tail: Option<u64> = .None
+    let follow: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--follow" || arg == "-f" {
+            follow = true; i += 1
+        } else if arg == "--session" || arg == "--session=" {
+            let raw: str = if arg == "--session=" {
+                fail usage("--session requires SESSION_ID")
+            } else {
+                let (v, next) = next_value(args, i, "--session")?
+                i = next
+                v
+            }
+            if raw.len() == 0 || has_control(raw) { fail usage("invalid session id") }
+            session = .Some(raw)
+            if arg == "--session" { continue }
+        } else if arg.starts_with("--session=") {
+            let raw: str = arg["--session=".len()..].clone()
+            if raw.len() == 0 || has_control(raw) { fail usage("invalid session id") }
+            session = .Some(raw); i += 1
+        } else if arg == "--tail" || arg.starts_with("--tail=") {
+            let raw: str = if arg.starts_with("--tail=") {
+                arg["--tail=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--tail")?
+                i = next
+                v
+            }
+            tail = .Some(parse_positive_int(raw, "--tail")?)
+            if arg == "--tail" { continue }
+        } else if arg.starts_with("-") {
+            fail usage("unknown logs option ${arg}")
+        } else {
+            fail usage("unexpected argument ${arg}")
+        }
+        i += 1
+    }
+    Command.Logs { args: LogsArgs { session, tail, follow } }
 }
 
 priv fn parse_report(args: Vec<str>, start: u64) -> Command fails { CliError } {
@@ -542,19 +701,32 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
     } else if cmd == "doctor" {
         if parts.len() != 1 { fail usage("doctor takes no arguments") }
         Command.Doctor
+    } else if cmd == "info" {
+        if parts.len() != 1 { fail usage("info takes no arguments") }
+        Command.Info
+    } else if cmd == "status" {
+        if parts.len() != 1 { fail usage("status takes no arguments") }
+        Command.Status
+    } else if cmd == "analyze" {
+        let (workspace, framework) = parse_context_opts(parts, 1, "analyze")?
+        Command.Analyze { workspace, framework }
+    } else if cmd == "plan" {
+        parse_plan(parts, 1)?
     } else if cmd == "build" {
         Command.Build { args: parse_build(parts, 1)? }
     } else if cmd == "sessions" {
-        if parts.len() < 2 { fail usage("sessions requires list, pause, resume or cancel") }
+        if parts.len() < 2 { fail usage("sessions requires list, inspect, wait, pause, resume or cancel") }
         let sub: str = parts[1].clone()
         if sub == "list" {
             if parts.len() != 2 { fail usage("sessions list takes no arguments") }
             Command.SessionsList
-        } else if sub == "pause" || sub == "resume" || sub == "cancel" {
+        } else if sub == "inspect" || sub == "wait" || sub == "pause" || sub == "resume" || sub == "cancel" {
             if parts.len() != 3 { fail usage("sessions ${sub} requires SESSION_ID") }
             let id: str = parts[2].clone()
             if id.len() == 0 || has_control(id) { fail usage("invalid session id") }
-            if sub == "pause" { Command.SessionsPause { id } }
+            if sub == "inspect" { Command.SessionsInspect { id } }
+            else if sub == "wait" { Command.SessionsWait { id } }
+            else if sub == "pause" { Command.SessionsPause { id } }
             else if sub == "resume" { Command.SessionsResume { id } }
             else { Command.SessionsCancel { id } }
         } else {
@@ -563,17 +735,80 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
     } else if cmd == "report" {
         parse_report(parts, 1)?
     } else if cmd == "governor" {
-        if parts.len() < 2 { fail usage("governor requires snapshot") }
+        if parts.len() < 2 { fail usage("governor requires snapshot, status, pressure or set") }
         let sub: str = parts[1].clone()
-        if sub == "snapshot" {
-            if parts.len() != 2 { fail usage("governor snapshot takes no arguments") }
+        if sub == "snapshot" || sub == "status" || sub == "pressure" {
+            if parts.len() != 2 { fail usage("governor ${sub} takes no arguments") }
             Command.GovernorSnapshot
         } else if sub == "set" {
             parse_governor_set(parts, 2)?
         } else {
             fail usage("unknown governor subcommand ${sub}")
         }
-    } else if cmd == "top" {
+    } else if cmd == "scheduler" {
+        if parts.len() < 2 { fail usage("scheduler requires status, queue, inspect or explain") }
+        let sub: str = parts[1].clone()
+        if sub == "status" {
+            if parts.len() != 2 { fail usage("scheduler status takes no arguments") }
+            Command.SchedulerStatus
+        } else if sub == "queue" {
+            if parts.len() != 2 { fail usage("scheduler queue takes no arguments") }
+            Command.SchedulerQueue
+        } else if sub == "inspect" || sub == "explain" {
+            if parts.len() != 3 { fail usage("scheduler ${sub} requires SESSION_ID") }
+            let id: str = parts[2].clone()
+            if id.len() == 0 || has_control(id) { fail usage("invalid session id") }
+            Command.SchedulerInspect { id }
+        } else {
+            fail usage("unknown scheduler subcommand ${sub}")
+        }
+    } else if cmd == "logs" {
+        parse_logs(parts, 1)?
+    } else if cmd == "toolchain" {
+        if parts.len() < 2 { fail usage("toolchain requires list, detect, check or inspect NAME") }
+        let sub: str = parts[1].clone()
+        if sub == "list" || sub == "detect" || sub == "check" {
+            if parts.len() != 2 { fail usage("toolchain ${sub} takes no arguments") }
+            Command.ToolchainReport { subject: .None }
+        } else if sub == "inspect" {
+            if parts.len() != 3 { fail usage("toolchain inspect requires NAME") }
+            let name: str = parts[2].clone()
+            if name.len() == 0 || has_control(name) { fail usage("invalid toolchain name") }
+            Command.ToolchainReport { subject: .Some(name) }
+        } else {
+            fail usage("unknown toolchain subcommand ${sub}")
+        }
+    } else if cmd == "hardware" {
+        if parts.len() != 2 { fail usage("hardware requires info, capabilities or pressure") }
+        let sub: str = parts[1].clone()
+        if sub == "info" || sub == "capabilities" || sub == "pressure" {
+            Command.HardwareSnapshot { view: sub }
+        } else {
+            fail usage("unknown hardware subcommand ${sub}")
+        }
+    } else if cmd == "daemon" {
+        if parts.len() != 2 { fail usage("daemon requires start, stop, restart, status, inspect or ping") }
+        let sub: str = parts[1].clone()
+        if sub == "ping" { Command.DaemonPing }
+        else if sub == "status" { Command.DaemonStatus }
+        else if sub == "inspect" { Command.DaemonInspect }
+        else if sub == "start" { Command.DaemonStart }
+        else if sub == "stop" { Command.DaemonStop }
+        else if sub == "restart" { Command.DaemonRestart }
+        else { fail usage("unknown daemon subcommand ${sub}") }
+    } else if cmd == "verify" {
+        if parts.len() != 2 { fail usage("verify requires PATH") }
+        let path: str = parts[1].clone()
+        if path.len() == 0 || has_control(path) { fail usage("invalid path") }
+        Command.Verify { path }
+    } else if cmd == "artifacts" {
+        if parts.len() != 3 { fail usage("artifacts requires verify PATH") }
+        let sub: str = parts[1].clone()
+        if sub != "verify" && sub != "inspect" { fail usage("artifacts requires verify PATH") }
+        let path: str = parts[2].clone()
+        if path.len() == 0 || has_control(path) { fail usage("invalid path") }
+        Command.Verify { path }
+    } else if cmd == "top" || cmd == "tui" || cmd == "monitor" {
         Command.Top { args: parse_top(parts, 1)? }
     } else if cmd == "cache" {
         if parts.len() != 2 { fail usage("cache requires stats or clear") }

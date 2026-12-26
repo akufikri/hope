@@ -106,6 +106,8 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
 ./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
 ./tests/e2e_top.sh           # OpenTUI hope top PTY/headless dashboard checks with fake toolchain
+./tests/e2e_cli.sh           # expanded CLI commands against real coordinator
+./tests/e2e_install.sh       # one-command installer isolated prefix/home smoke test
 ./tests/e2e_cache.sh         # verified-artifact cache hit/miss/tamper/clear checks
 ```
 
@@ -140,6 +142,24 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
   on `PATH` to generate wrappers, and network/warm caches for Gradle 8.14,
   AGP 8.12.0 and Kotlin plugin 2.2.21
 
+## Install
+
+One command builds the Blood CLI, Rust coordinator/dashboard/client, fetches the
+pinned OpenTUI native library, installs command symlinks into `~/.local/bin`
+(`hope`, `hope-top`, `hope-coordinator`, `hope-client`, `hope-policy`), and
+starts a persistent per-user coordinator service (launchd on macOS; systemd
+user unit on Linux):
+
+```sh
+./install.sh
+hope daemon status
+hope top
+```
+
+Options: `--prefix DIR`, `--home DIR`, `--debug`, `--skip-build`,
+`--no-service`, `--uninstall`. The installer is idempotent; re-run it after
+pulling updates. No manual symlink or LaunchAgent editing is required.
+
 ## CLI usage
 
 The `hope` CLI (`core/blood/cli/hope`) connects to an already-running
@@ -147,23 +167,33 @@ coordinator; it does not start one. Socket selection: `--socket PATH`, then
 `--home DIR`, then `$HOPE_HOME`, then `$HOME/.hope`.
 
 ```sh
+hope info
+hope status
+hope analyze [--workspace PATH] [--framework NAME]
+hope plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] \
+          [--framework NAME] [--workspace PATH] [--explain]
 hope doctor
 hope build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] \
-           [--priority low|normal|high|critical] [--workspace PATH]
-hope sessions list
-hope sessions pause SESSION_ID
-hope sessions resume SESSION_ID
-hope sessions cancel SESSION_ID
+           [--priority low|normal|high|critical] [--workspace PATH] \
+           [--auto-cancel-on-critical]
+hope sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID
 hope report SESSION_ID [--format json|text]
-hope governor snapshot
+hope governor snapshot|status|pressure
 hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
                   [--safety-reserve SIZE] [--disk-reserve SIZE]
+hope scheduler status|queue|inspect ID|explain ID
+hope logs [--session ID] [--tail N] [--follow]
+hope toolchain list|detect|check|inspect NAME
+hope hardware info|capabilities|pressure
+hope daemon start|stop|restart|status|inspect|ping
+hope verify PATH
+hope artifacts verify PATH
 hope benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|\
                 tuned-sequential|rust-only|blood-rust] \
                [--workload single-warm-rn|two-warm-rn] [--repetitions N] \
                [--seed N] [--cache-mode warm|cold] [--artifact apk|aab] \
                [--out DIR] [--dry-run]
-hope top [--refresh-ms N] [--once] [--no-color]
+hope top|tui|monitor [--refresh-ms N] [--once] [--no-color]
 hope cache stats
 hope cache clear
 ```
@@ -184,6 +214,27 @@ effective priority one step and reserves a 10% memory margin on profile-backed
 demands; `balanced` is unchanged; `turbo` promotes effective priority one step
 without shrinking demand. All modes preserve the governor safety reserve and
 original session spec values remain in reports/receipts.
+
+Opt-in Critical pressure auto-cancel requires BOTH coordinator
+`--critical-autocancel-grace-ms MS` (>0; default 0 disabled) and session opt-in
+`hope build --auto-cancel-on-critical`. After the grace period at authoritative
+Critical pressure, only RUNNING/VERIFYING `priority=low` or opted-in sessions
+are cancelled (`session.auto_cancel_requested`,
+`governor.pressure_autocancel`, state reason `pressure_autocancel`); normal/
+high/non-opted-in sessions are untouched, pressure recovery before grace
+cancels nothing, and cleanup remains ownership-verified (unconfirmed cleanup
+finalizes FAILED).
+`hope info`/`status` expose coordinator identity and summary state.
+`hope plan`/`analyze` call read-only `project.plan` (same adapter detection and
+toolchain resolution as build, no session/build). `hope verify` and
+`hope artifacts verify` call `artifact.verify` with the official configured
+verifier. `hope scheduler` reads summary/queued sessions or a session report.
+`hope toolchain` returns the doctor toolchain report. `hope hardware` wraps the
+telemetry/governor snapshot. `hope tui`/`monitor` are aliases for `hope top`.
+`hope daemon` manages the local coordinator (`start` spawns a detached
+coordinator with the detected SDK/policy worker; `stop` sends SIGTERM to the
+pid reported by hello and waits for the socket to disappear).
+
 `hope cache stats|clear` reads/clears the optional verified-artifact cache
 (enabled with coordinator `--cache-max-mb N --cache-dir PATH`, default disabled
 `0`). `report.get` summary includes cache stats/limits.
@@ -227,7 +278,7 @@ fixtures/           Fake toolchain (SDK/JDK/flutter/apksigner/jarsigner), fake
                     RN/Expo/Flutter/Kotlin projects and fake policy workers
 benchmarks/         reproducible benchmark harness, probe and harness tests
 scripts/            fetch-opentui.sh (pinned OpenTUI native library downloader)
-tests/              e2e_core/full/real_toolchain/benchmark/top/cache end-to-end harnesses
+tests/              e2e_core/full/real_toolchain/benchmark/top/cache/cli/install harnesses
 docs/               Local design documents (ignored by git in this repo state)
 ```
 
@@ -299,9 +350,10 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   `./scripts/fetch-opentui.sh` once per checkout (macOS arm64 / Linux x86_64).
   Benchmark tab is informational because no live benchmark IPC exists yet.
   See [`core/rust/crates/top/README.md`](core/rust/crates/top/README.md).
-- **Governor:** no automatic cancellation at Critical pressure (admission
-  closes and reports maintenance deferred); disk admission is re-checked at
-  reservation time, not a durable reservation.
+- **Governor:** Critical pressure closes admission; optional auto-cancel is
+  off by default and requires both `--critical-autocancel-grace-ms > 0` and
+  per-session `--auto-cancel-on-critical` (low priority only). Disk admission
+  is re-checked at reservation time, not a durable reservation.
 - **Pause/resume:** only `QUEUED` sessions can be paused; running builds are
   never SIGSTOPped.
 - **Workspace lock:** exclusive per canonical workspace path; isolated output
@@ -322,8 +374,8 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   H02 (B0-B4, two-warm-rn/single-warm-rn, raw JSONL + summary); measured H13
   results and the H14 private alpha are not published yet. Disk I/O and energy
   are reported as null until a probe supplies them.
-- **Not implemented yet:** Linux/procfs telemetry, Windows support, and the
-  H13/H14 release gates.
+- **Not implemented yet:** Windows support, H13 measured benchmark publication,
+  H14 private alpha, and the proposed CI/TUI `init`/`config` file workflows.
 
 ## Contributing workflow
 

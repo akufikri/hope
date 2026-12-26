@@ -24,6 +24,7 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_LOG_MAX_LINES: u64 = 400;
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_CACHE_MAX_MB: u64 = 0;
+pub const DEFAULT_CRITICAL_AUTOCANCEL_GRACE_MS: u64 = 0;
 
 pub const USAGE: &str = "\
 hope-coordinator — local per-user build orchestration core
@@ -61,6 +62,10 @@ OPTIONS:
     --log-max-bytes N              Bounded build log bytes kept per session (default: 65536)
     --cache-max-mb MB              Verified-artifact cache budget; 0 disables (default: 0)
     --cache-dir PATH               Cache directory (default: <state>/cache when enabled)
+    --critical-autocancel-grace-ms MS
+                                   Opt-in pressure policy: cancel opted-in low-priority
+                                   sessions after this Critical-pressure grace period
+                                   (default: 0 disabled; never cancels normal/high)
     -h, --help                     Print this help
     -V, --version                  Print version
 
@@ -100,6 +105,7 @@ pub struct CliConfig {
     pub log_max_bytes: usize,
     pub cache_max_bytes: u64,
     pub cache_dir: Option<PathBuf>,
+    pub critical_autocancel_grace: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +164,7 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
     let mut log_max_bytes = DEFAULT_LOG_MAX_BYTES;
     let mut cache_max_mb = DEFAULT_CACHE_MAX_MB;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut critical_autocancel_grace_ms = DEFAULT_CRITICAL_AUTOCANCEL_GRACE_MS;
 
     let mut i = 0;
     while i < args.len() {
@@ -231,6 +238,9 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
                 cache_max_mb = v;
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(next(arg)?)),
+            "--critical-autocancel-grace-ms" => {
+                critical_autocancel_grace_ms = parse_u64(&next(arg)?, arg)?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -273,6 +283,7 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
         log_max_bytes: log_max_bytes as usize,
         cache_max_bytes: cache_max_mb.saturating_mul(1024 * 1024),
         cache_dir: cache_dir.map(|p| std::path::absolute(&p).unwrap_or(p)),
+        critical_autocancel_grace: Duration::from_millis(critical_autocancel_grace_ms),
     };
     Ok((CliAction::Run, Some(config)))
 }
@@ -310,6 +321,7 @@ pub struct ResolvedConfig {
     pub log_max_bytes: usize,
     pub cache_max_bytes: u64,
     pub cache_dir: PathBuf,
+    pub critical_autocancel_grace: Duration,
 }
 
 impl CliConfig {
@@ -367,6 +379,7 @@ impl CliConfig {
             log_max_bytes: self.log_max_bytes,
             cache_max_bytes: self.cache_max_bytes,
             cache_dir,
+            critical_autocancel_grace: self.critical_autocancel_grace,
         })
     }
 
@@ -447,6 +460,7 @@ mod tests {
         assert_eq!(cfg.event_bus_capacity, 64);
         assert_eq!(cfg.cache_max_bytes, 0);
         assert_eq!(cfg.cache_dir, None);
+        assert_eq!(cfg.critical_autocancel_grace, Duration::ZERO);
 
         let (_, cfg) = parse_args(&args(&[
             "--home",
@@ -465,6 +479,8 @@ mod tests {
             "64",
             "--cache-dir",
             "/tmp/hope-cache",
+            "--critical-autocancel-grace-ms",
+            "1500",
         ]))
         .unwrap();
         let cfg = cfg.unwrap();
@@ -475,6 +491,7 @@ mod tests {
         assert_eq!(cfg.telemetry_interval, Duration::from_millis(0));
         assert_eq!(cfg.cache_max_bytes, 64 * 1024 * 1024);
         assert_eq!(cfg.cache_dir, Some(PathBuf::from("/tmp/hope-cache")));
+        assert_eq!(cfg.critical_autocancel_grace, Duration::from_millis(1500));
     }
 
     #[test]

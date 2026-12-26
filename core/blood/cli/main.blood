@@ -161,6 +161,385 @@ priv fn cmd_doctor(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.
     0
 }
 
+priv fn cmd_info(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let hello: std.json.Value = rpc_hello(fd, tag)?
+    let gov_reply = rpc(fd, tag, "governor.snapshot", empty_object())?
+    let governor: std.json.Value = unwrap_reply(move gov_reply)?
+    let tool_reply = rpc(fd, tag, "toolchain.report", empty_object())?
+    let toolchain: std.json.Value = unwrap_reply(move tool_reply)?
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("ok", std.json.Value.Bool { value: true })
+    o.push("kind", std.json.Value.Str { value: "info".clone() })
+    o.push("socket", std.json.Value.Str { value: socket })
+    o.push("hello", hello)
+    o.push("governor", governor)
+    o.push("toolchain", toolchain)
+    print_json(o.finish())?
+    0
+}
+
+priv fn cmd_project_plan(g: GlobalOpts, artifact: str, variant: Option<str>, flavor: Option<str>, framework: Option<str>, workspace: Option<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let ws: str = workspace_path(workspace)?
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let _hello: std.json.Value = rpc_hello(fd, tag)?
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("workspace", std.json.Value.Str { value: ws })
+    params.push("artifact", std.json.Value.Str { value: artifact.clone() })
+    match variant {
+        .Some(v) => params.push("variant", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    match flavor {
+        .Some(v) => params.push("flavor", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    match framework {
+        .Some(v) => params.push("framework", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    let reply = rpc(fd, tag, "project.plan", params.finish())?
+    let result: std.json.Value = unwrap_reply(move reply)?
+    print_json(result)?
+    0
+}
+
+priv fn cmd_sessions_wait(g: GlobalOpts, id: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let _hello: std.json.Value = rpc_hello(fd, tag)?
+    loop {
+        let status_reply = rpc(fd, tag, "session.status", object_with_str("session_id", id.clone()))?
+        let status: std.json.Value = unwrap_reply(move status_reply)?
+        let state: str = match status.get_view("session") {
+            .Some(s) => required_str(s, "state")?,
+            .None => fail .Coordinator { message: "session.status result missing session" },
+        }
+        if state == "SUCCEEDED" {
+            print_json(status)?
+            return EXIT_OK
+        }
+        if state == "FAILED" {
+            let verify_failed: bool = looks_like_verification_failure(status)
+            print_json(status)?
+            if verify_failed { return EXIT_VERIFY }
+            return EXIT_BUILD
+        }
+        if state == "CANCELLED" {
+            print_json(status)?
+            return EXIT_CANCEL
+        }
+        std.time.sleep(std.time.nanos(200_000_000))
+    }
+}
+
+priv fn cmd_verify(g: GlobalOpts, path: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let abs: str = try { std.path.resolve(path)? } catch {
+        std.sys.IoError { .. } => fail .Environment { message: "cannot resolve artifact path" },
+    }
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let _hello: std.json.Value = rpc_hello(fd, tag)?
+    let reply = rpc(fd, tag, "artifact.verify", object_with_str("path", abs))?
+    match reply.result {
+        .Some(result) => {
+            print_json(result)?
+            EXIT_OK
+        },
+        .None => {
+            let code: str = match reply.error_code { .Some(c) => c, .None => "malformed coordinator response".clone() }
+            let msg: str = match reply.error_message { .Some(m) => m, .None => "".clone() }
+            print_stderr("hope: ${code}: ${msg}")
+            if code == "HOPE_VERIFY_FAILED" { EXIT_VERIFY }
+            else if code == "HOPE_TOOLCHAIN_MISSING" { EXIT_ENV }
+            else { EXIT_COORDINATOR }
+        },
+    }
+}
+
+priv fn cmd_logs(g: GlobalOpts, args: LogsArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let _hello: std.json.Value = rpc_hello(fd, tag)?
+    let wanted: Option<str> = args.session
+    let sid: Option<str> = match wanted {
+        .Some(id) => .Some(id.clone()),
+        .None => {
+            let list_params: std.json.ObjectBuilder = std.json.object()
+            list_params.push("limit", std.json.Value.from_u64(1))
+            let list_reply = rpc(fd, tag, "session.list", list_params.finish())?
+            let list: std.json.Value = unwrap_reply(move list_reply)?
+            let found: Option<str> = .None
+            match list.get_view("sessions") {
+                .Some(rows) => if rows.is_array() && rows.len() > 0 {
+                    if rows.at_view(0) is .Some(row) {
+                        found = opt_string_field(row, "id")
+                    }
+                },
+                .None => (),
+            }
+            found
+        },
+    }
+    let session_id: str = match sid {
+        .Some(id) => id,
+        .None => {
+            write_stdout("{\"logs\":[],\"events\":[]}\n")?
+            return EXIT_OK
+        },
+    }
+    loop {
+        let reply = rpc(fd, tag, "report.get", object_with_str("session_id", session_id.clone()))?
+        let result: std.json.Value = unwrap_reply(move reply)?
+        print_json(result)?
+        if !args.follow { return EXIT_OK }
+        std.time.sleep(std.time.nanos(1_000_000_000))
+    }
+}
+
+priv fn find_coordinator_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOPE_COORDINATOR_BIN") {
+        .Some(p) => if harness_exists(p) { return .Some(p) },
+        .None => (),
+    }
+    for candidate in ["core/rust/target/release/hope-coordinator", "core/rust/target/debug/hope-coordinator", "hope-coordinator"] {
+        let c: str = candidate.clone()
+        if harness_exists(c.clone()) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn find_policy_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOPE_POLICY_BIN") {
+        .Some(p) => if harness_exists(p) { return .Some(p) },
+        .None => (),
+    }
+    for candidate in ["core/blood/policy/hope-policy", "hope-policy"] {
+        let c: str = candidate.clone()
+        if harness_exists(c.clone()) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn valid_android_sdk(path: str) -> bool needs { std.sys.Fs } {
+    harness_exists(std.path.join(path.clone(), "platforms")) && harness_exists(std.path.join(path, "build-tools"))
+}
+
+priv fn find_android_sdk() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOPE_ANDROID_SDK") {
+        .Some(p) => if valid_android_sdk(p.clone()) { return .Some(p) },
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("ANDROID_HOME") {
+        .Some(p) => if valid_android_sdk(p.clone()) { return .Some(p) },
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("ANDROID_SDK_ROOT") {
+        .Some(p) => if valid_android_sdk(p.clone()) { return .Some(p) },
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => {
+            for candidate in ["android-sdk", "Library/Android/sdk"] {
+                let p: str = std.path.join(home.clone(), candidate.clone())
+                if valid_android_sdk(p.clone()) { return .Some(p) }
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn resolve_home_for(g: GlobalOpts) -> Option<str> needs { std.sys.Env } {
+    match g.home {
+        .Some(h) => if h.len() > 0 { .Some(h.clone()) } else { .None },
+        .None => match std.sys.Env.var_non_empty("HOPE_HOME") {
+            .Some(h) => .Some(h.clone()),
+            .None => match std.sys.Env.var_non_empty("HOME") {
+                .Some(u) => .Some("${u}/.hope"),
+                .None => .None,
+            },
+        },
+    }
+}
+
+priv fn socket_connectable(socket: str) -> bool needs { std.os.Libc } {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.os.unix_connect(socket)?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn daemon_start_result(g: GlobalOpts) -> std.json.Value needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    if socket_connectable(socket.clone()) {
+        fail .Environment { message: "coordinator already running at ${socket}" }
+    }
+    let bin: str = match find_coordinator_bin() {
+        .Some(b) => b,
+        .None => fail .Environment { message: "hope-coordinator not found: set HOPE_COORDINATOR_BIN, run install.sh, or build core/rust" },
+    }
+    let home: Option<str> = resolve_home_for(g)
+    let cmd: std.sys.Command = std.sys.command(bin.clone())
+    let out_log: str = match home.clone() { .Some(h) => "${h}/coordinator.out.log", .None => "/tmp/hope-coordinator.out.log" }
+    let err_log: str = match home.clone() { .Some(h) => "${h}/coordinator.err.log", .None => "/tmp/hope-coordinator.err.log" }
+    match home {
+        .Some(h) => {
+            std.sys.arg(mut cmd, "--home")
+            std.sys.arg(mut cmd, h)
+        },
+        .None => (),
+    }
+    match g.socket {
+        .Some(s) => {
+            std.sys.arg(mut cmd, "--socket")
+            std.sys.arg(mut cmd, s)
+        },
+        .None => (),
+    }
+    std.sys.arg(mut cmd, "--idle-grace-ms")
+    std.sys.arg(mut cmd, "31536000000")
+    match find_policy_bin() {
+        .Some(p) => {
+            std.sys.arg(mut cmd, "--policy-worker")
+            std.sys.arg(mut cmd, p)
+        },
+        .None => (),
+    }
+    match find_android_sdk() {
+        .Some(p) => {
+            std.sys.arg(mut cmd, "--android-sdk")
+            std.sys.arg(mut cmd, p)
+        },
+        .None => (),
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: out_log, append: true },
+        stderr: std.sys.Stream.File { path: err_log.clone(), append: true },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, path } => fail .Environment { message: "cannot start coordinator (${bin}): ${kind} ${path}" },
+    }
+    let pid: u32 = match move std.sys.IoChild.detach(move child) {
+        .Ok(p) => p,
+        .Err(std.sys.IoDetachError { child: failed_child, .. }) => {
+            std.sys.IoChild.abort(move failed_child)
+            fail .Environment { message: "coordinator detach failed" }
+        },
+    }
+    for _ in 0..40 {
+        if socket_connectable(socket.clone()) { break }
+        std.time.sleep(std.time.nanos(50_000_000))
+    }
+    if !socket_connectable(socket.clone()) {
+        fail .Environment { message: "coordinator did not become reachable at ${socket}; see ${err_log}" }
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("started", std.json.Value.Bool { value: true })
+    o.push("pid", std.json.Value.from_u64(pid.to_u64()))
+    o.push("socket", std.json.Value.Str { value: socket })
+    o.finish()
+}
+
+priv fn daemon_stop_result(g: GlobalOpts) -> std.json.Value needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    if !socket_connectable(socket.clone()) {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("stopped", std.json.Value.Bool { value: false })
+        o.push("running", std.json.Value.Bool { value: false })
+        return o.finish()
+    }
+    let fd: std.os.Fd = connect_coordinator(socket.clone())?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let hello: std.json.Value = rpc_hello(fd, tag)?
+    let pid: u64 = match hello.get_view("coordinator_pid") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => fail .Coordinator { message: "hello missing coordinator_pid" } },
+        .None => fail .Coordinator { message: "hello missing coordinator_pid" },
+    }
+    let cmd: std.sys.Command = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-TERM")
+    let s: str = ""
+    s.push_u64(pid)
+    std.sys.arg(mut cmd, s)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, path } => fail .Environment { message: "cannot signal coordinator pid ${pid}: ${kind} ${path}" },
+    }
+    match out.status {
+        .Code { code } => if code != 0 { fail .Environment { message: "kill -TERM ${pid} exited ${code}" } },
+        _ => fail .Environment { message: "kill -TERM ${pid} did not exit cleanly" },
+    }
+    for _ in 0..100 {
+        if !socket_connectable(socket.clone()) { break }
+        std.time.sleep(std.time.nanos(50_000_000))
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("stopped", std.json.Value.Bool { value: !socket_connectable(socket.clone()) })
+    o.push("pid", std.json.Value.from_u64(pid))
+    o.push("old_pid", std.json.Value.from_u64(pid))
+    o.push("socket", std.json.Value.Str { value: socket })
+    o.finish()
+}
+
+priv fn cmd_daemon_start(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let result: std.json.Value = daemon_start_result(g)?
+    print_json(result)?
+    EXIT_OK
+}
+
+priv fn cmd_daemon_stop(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let result: std.json.Value = daemon_stop_result(g)?
+    print_json(result)?
+    EXIT_OK
+}
+
+priv fn cmd_daemon_restart(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let stopped: std.json.Value = daemon_stop_result(g)?
+    let started: std.json.Value = daemon_start_result(g)?
+    let sock: std.json.Value = match started.get_view("socket") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let pid: std.json.Value = match started.get_view("pid") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("restarted", std.json.Value.Bool { value: true })
+    o.push("stopped", std.json.Value.Bool { value: true })
+    o.push("started", std.json.Value.Bool { value: true })
+    o.push("pid", pid)
+    o.push("socket", sock)
+    o.push("stop", stopped)
+    o.push("start", started)
+    print_json(o.finish())?
+    EXIT_OK
+}
+
 priv fn harness_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
@@ -300,6 +679,9 @@ priv fn cmd_build(g: GlobalOpts, args: BuildArgs) -> u8 needs { std.os.Libc, std
         .Some(v) => params.push("flavor", std.json.Value.Str { value: v.clone() }),
         .None => (),
     }
+    if args.auto_cancel_on_critical {
+        params.push("auto_cancel_on_critical", std.json.Value.Bool { value: true })
+    }
     let sub_reply = rpc(fd, tag, "session.submit", params.finish())?
     let sub_result: std.json.Value = unwrap_reply(move sub_reply)?
     let sid: str = match sub_result.get_view("session") {
@@ -367,6 +749,35 @@ priv fn cmd_report(g: GlobalOpts, id: str, format: str) -> u8 needs { std.os.Lib
     0
 }
 
+priv fn cmd_result(g: GlobalOpts, method: str, params: std.json.Value) -> std.json.Value needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    let fd: std.os.Fd = connect_coordinator(socket)?
+    defer std.os.close_quiet(move fd)
+    let tag: str = client_tag()
+    let _hello: std.json.Value = rpc_hello(fd, tag)?
+    let reply = rpc(fd, tag, method, params)?
+    let result: std.json.Value = unwrap_reply(move reply)?
+    result
+}
+
+priv fn cmd_daemon_status(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { CliError } {
+    let socket: str = resolve_socket_for(g)?
+    if !socket_connectable(socket.clone()) {
+        let o: std.json.ObjectBuilder = std.json.object()
+        o.push("running", std.json.Value.Bool { value: false })
+        o.push("socket", std.json.Value.Str { value: socket })
+        print_json(o.finish())?
+        return EXIT_OK
+    }
+    let hello: std.json.Value = cmd_result(g, "hello", empty_object())?
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("running", std.json.Value.Bool { value: true })
+    o.push("socket", std.json.Value.Str { value: socket })
+    o.push("hello", hello)
+    print_json(o.finish())?
+    EXIT_OK
+}
+
 pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Fs } fails { CliError } {
     let global: GlobalOpts = parsed.global
     match parsed.command {
@@ -383,8 +794,14 @@ pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys
             EXIT_USAGE
         },
         .Doctor => cmd_doctor(global)?,
+        .Info => cmd_info(global)?,
+        .Status => cmd_simple(global, "report.get", empty_object())?,
+        .Analyze { workspace, framework } => cmd_project_plan(global, "apk".clone(), .Some("release".clone()), .None, framework, workspace)?,
+        .Plan { args } => cmd_project_plan(global, args.artifact.clone(), args.variant.clone(), args.flavor.clone(), args.framework.clone(), args.workspace.clone())?,
         .Build { args } => cmd_build(global, args)?,
         .SessionsList => cmd_simple(global, "session.list", empty_object())?,
+        .SessionsInspect { id } => cmd_simple(global, "report.get", object_with_str("session_id", id))?,
+        .SessionsWait { id } => cmd_sessions_wait(global, id)?,
         .SessionsPause { id } => cmd_simple(global, "session.pause", object_with_str("session_id", id))?,
         .SessionsResume { id } => cmd_simple(global, "session.resume", object_with_str("session_id", id))?,
         .SessionsCancel { id } => cmd_simple(global, "session.cancel", object_with_str("session_id", id))?,
@@ -410,6 +827,29 @@ pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys
             }
             cmd_simple(global, "governor.set", params.finish())?
         },
+        .SchedulerStatus => cmd_simple(global, "report.get", empty_object())?,
+        .SchedulerQueue => cmd_simple(global, "session.list", object_with_str("state", "QUEUED".clone()))?,
+        .SchedulerInspect { id } => cmd_simple(global, "report.get", object_with_str("session_id", id))?,
+        .Logs { args } => cmd_logs(global, args)?,
+        .ToolchainReport { subject } => {
+            let _ = subject;
+            cmd_simple(global, "toolchain.report", empty_object())?
+        },
+        .HardwareSnapshot { view } => {
+            let result: std.json.Value = cmd_result(global, "governor.snapshot", empty_object())?
+            let o: std.json.ObjectBuilder = std.json.object()
+            o.push("view", std.json.Value.Str { value: view.clone() })
+            o.push("snapshot", result)
+            print_json(o.finish())?
+            0
+        },
+        .DaemonPing => cmd_simple(global, "hello", empty_object())?,
+        .DaemonStatus => cmd_daemon_status(global)?,
+        .DaemonInspect => cmd_info(global)?,
+        .DaemonStart => cmd_daemon_start(global)?,
+        .DaemonStop => cmd_daemon_stop(global)?,
+        .DaemonRestart => cmd_daemon_restart(global)?,
+        .Verify { path } => cmd_verify(global, path)?,
         .Benchmark { args } => cmd_benchmark(args)?,
         .Top { args } => cmd_top(global, args)?,
         .CacheStats => cmd_simple(global, "cache.stats", empty_object())?,

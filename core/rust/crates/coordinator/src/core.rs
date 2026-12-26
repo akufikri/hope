@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use hope_adapters::{
     detect_project, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
 };
+use hope_artifact::{verify_path, VerificationConfig};
 use hope_cache::Cache;
 use hope_governor::{
     Governor, GovernorError, GovernorPolicyUpdate, PressureSample, PressureUpdate,
@@ -25,7 +26,8 @@ use hope_ipc::protocol::{
     codes, METHOD_EVENTS_SUBSCRIBE, METHOD_GOVERNOR_SET, METHOD_GOVERNOR_SNAPSHOT, METHOD_HELLO,
     METHOD_CACHE_CLEAR, METHOD_CACHE_STATS, METHOD_REPORT_GET, METHOD_SESSION_CANCEL,
     METHOD_SESSION_LIST, METHOD_SESSION_PAUSE, METHOD_SESSION_RESUME, METHOD_SESSION_STATUS,
-    METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT, PROTOCOL_VERSION,
+    METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT, METHOD_PROJECT_PLAN, METHOD_ARTIFACT_VERIFY,
+    PROTOCOL_VERSION,
 };
 use hope_ipc::{Event, EventBus, EventFilter, Handler, HandlerOutcome, Request, RpcError, StreamReply};
 use hope_state::recovery::{reconcile_session_processes, ProcessReconciliation, RecoveryOptions};
@@ -267,6 +269,14 @@ fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
         Some(value) => value.as_u64().map(Some).ok_or_else(|| {
             invalid(format!("param {key:?} must be an unsigned integer"))
         }),
+    }
+}
+
+fn optional_bool(params: &Value, key: &str) -> Result<Option<bool>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("param {key:?} must be a boolean"))),
     }
 }
 
@@ -677,7 +687,8 @@ impl Core {
                 "adapter.rn-expo",
                 "adapter.flutter",
                 "adapter.kotlin",
-                "artifact.verify"
+                "artifact.verify",
+                "project.plan"
             ],
             "policy": {
                 "engine": self.policy_name(),
@@ -709,6 +720,7 @@ impl Core {
         let variant = optional_string(params, "variant", MAX_LABEL_BYTES)?;
         let flavor = optional_string(params, "flavor", MAX_LABEL_BYTES)?;
         let mode = optional_string(params, "mode", MAX_LABEL_BYTES)?;
+        let auto_cancel_on_critical = optional_bool(params, "auto_cancel_on_critical")?;
         let toolchain = optional_string(params, "toolchain_fingerprint", MAX_LABEL_BYTES)?;
 
         let raw_path = Path::new(&workspace_raw);
@@ -810,6 +822,9 @@ impl Core {
         if let Some(v) = mode {
             spec.insert("mode".into(), json!(v));
         }
+        if auto_cancel_on_critical == Some(true) {
+            spec.insert("auto_cancel_on_critical".into(), json!(true));
+        }
         if let Some(v) = toolchain {
             spec.insert("toolchain_fingerprint".into(), json!(v));
         }
@@ -840,6 +855,89 @@ impl Core {
                 "session": SessionView::from(existing),
                 "deduplicated": true,
             })),
+        }
+    }
+
+    fn handle_project_plan(&self, request: &Request) -> Result<Value, RpcError> {
+        reject_unknown_params(
+            &request.params,
+            &["workspace", "artifact", "variant", "flavor", "framework"],
+        )?;
+        let workspace_raw = require_string(&request.params, "workspace")?;
+        let artifact = match optional_string(&request.params, "artifact", 16)? {
+            Some(v) => v,
+            None => "apk".to_string(),
+        };
+        if artifact != "apk" && artifact != "aab" {
+            return Err(invalid("artifact must be \"apk\" or \"aab\""));
+        }
+        let variant = optional_string(&request.params, "variant", MAX_LABEL_BYTES)?;
+        let flavor = optional_string(&request.params, "flavor", MAX_LABEL_BYTES)?;
+        let framework = optional_string(&request.params, "framework", MAX_LABEL_BYTES)?;
+        let raw_path = Path::new(&workspace_raw);
+        if !raw_path.is_absolute() {
+            return Err(invalid("workspace must be an absolute path"));
+        }
+        let canonical = fs::canonicalize(raw_path).map_err(|e| {
+            RpcError::new(
+                codes::UNSUPPORTED_PROJECT,
+                format!("workspace path is not accessible: {e}"),
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(RpcError::new(
+                codes::UNSUPPORTED_PROJECT,
+                "workspace must be a directory",
+            ));
+        }
+        let project = detect_project(&canonical, framework.as_deref()).map_err(adapter_err)?;
+        let resolved_toolchain =
+            resolve_toolchain(&canonical, &self.toolchain).map_err(adapter_err)?;
+        let plan = plan_build(
+            &project,
+            &PlanRequest {
+                artifact: artifact.clone(),
+                variant: variant.clone(),
+                flavor: flavor.clone(),
+            },
+            &resolved_toolchain,
+        )
+        .map_err(adapter_err)?;
+        Ok(json!({
+            "kind": "plan",
+            "project": {
+                "framework": project.framework,
+                "adapter": project.adapter,
+                "workspace": canonical,
+            },
+            "plan": plan,
+        }))
+    }
+
+    fn handle_artifact_verify(&self, request: &Request) -> Result<Value, RpcError> {
+        reject_unknown_params(&request.params, &["path"])?;
+        let path_raw = require_string(&request.params, "path")?;
+        let path = Path::new(&path_raw);
+        if !path.is_absolute() {
+            return Err(invalid("path must be an absolute path"));
+        }
+        let overrides = self.toolchain_overrides();
+        let config = VerificationConfig {
+            apksigner: overrides.apksigner.clone(),
+            jarsigner: overrides.jarsigner.clone(),
+            android_sdk: overrides.android_sdk.clone(),
+            jdk_home: overrides.jdk_home.clone(),
+            aapt2: None,
+            bundletool: None,
+            expected_application_id: None,
+            timeout: self.verification_timeout(),
+        };
+        match verify_path(path, &config) {
+            Ok(artifact) => Ok(json!({
+                "verified": true,
+                "artifact": artifact,
+            })),
+            Err(err) => Err(RpcError::new(err.code(), err.to_string())),
         }
     }
 
@@ -1215,6 +1313,69 @@ impl Core {
         }
     }
 
+    /// Opt-in Critical-pressure policy: request cancellation only for RUNNING/
+    /// VERIFYING low-priority sessions whose spec opted in. High/normal and
+    /// non-opted-in sessions are never touched; owned process cleanup remains
+    /// with the build worker and unconfirmed cleanup finalizes FAILED.
+    pub fn auto_cancel_low_sessions(&self, now: u64, grace_ms: u64) -> Vec<String> {
+        let _guard = self.lock_ops();
+        let Ok(sessions) = self.journal.list_sessions(&ListOptions {
+            state: None,
+            workspace_id: None,
+            limit: 1000,
+        }) else {
+            return Vec::new();
+        };
+        let Some(engine) = self.engine_handle() else {
+            return Vec::new();
+        };
+        let mut cancelled = Vec::new();
+        for session in sessions {
+            if !matches!(session.state, SessionState::Running | SessionState::Verifying) {
+                continue;
+            }
+            if session.spec.get("priority").and_then(|v| v.as_str()) != Some("low") {
+                continue;
+            }
+            if session
+                .spec
+                .get("auto_cancel_on_critical")
+                .and_then(|v| v.as_bool())
+                != Some(true)
+            {
+                continue;
+            }
+            let Some(build) = engine.active_build(&session.id) else {
+                continue;
+            };
+            let payload = json!({
+                "reason": "pressure_autocancel",
+                "priority": "low",
+                "grace_ms": grace_ms,
+                "pressure": "critical",
+            });
+            match self.journal.transition_session(
+                &session.id,
+                SessionState::Cancelling,
+                "session.state_changed",
+                json!({"reason": "pressure_autocancel"}),
+                now,
+            ) {
+                Ok((_updated, event)) => self.publish_record(event),
+                Err(_) => continue,
+            }
+            if let Ok(event) = self
+                .journal
+                .append_event(Some(&session.id), "session.auto_cancel_requested", &payload, now)
+            {
+                self.publish_record(event);
+            }
+            build.request_cancel_with_reason("pressure_autocancel");
+            cancelled.push(session.id);
+        }
+        cancelled
+    }
+
     fn handle_governor_snapshot(&self) -> Result<Value, RpcError> {
         let telemetry = self
             .telemetry
@@ -1532,6 +1693,8 @@ impl Core {
             METHOD_CACHE_CLEAR => HandlerOutcome::Reply(self.handle_cache_clear()),
             METHOD_REPORT_GET => HandlerOutcome::Reply(self.handle_report_get(&request)),
             METHOD_EVENTS_SUBSCRIBE => HandlerOutcome::Stream(self.handle_subscribe(&request)),
+            METHOD_PROJECT_PLAN => HandlerOutcome::Reply(self.handle_project_plan(&request)),
+            METHOD_ARTIFACT_VERIFY => HandlerOutcome::Reply(self.handle_artifact_verify(&request)),
             other => HandlerOutcome::Reply(Err(RpcError::new(
                 codes::UNKNOWN_METHOD,
                 format!("unknown method {other:?}"),

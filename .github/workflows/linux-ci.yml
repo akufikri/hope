@@ -47,6 +47,8 @@ jobs:
           cd core/blood
           blood check
           blood test
+          blood build hope_cli.main -o cli/hope
+          blood build hope_policy.main -o policy/hope-policy
       - name: Linux e2e core (IPC, process, recovery, fake policy workers)
         run: /bin/bash tests/e2e_core.sh
       - name: Linux e2e full (real Blood worker/CLI, fake toolchain)
@@ -55,3 +57,7 @@ jobs:
         run: /bin/bash tests/e2e_cache.sh
       - name: Linux e2e top (OpenTUI PTY/headless)
         run: /bin/bash tests/e2e_top.sh
+      - name: Linux e2e CLI commands
+        run: /bin/bash tests/e2e_cli.sh
+      - name: Linux installer smoke
+        run: /bin/bash tests/e2e_install.sh

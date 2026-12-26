@@ -259,6 +259,80 @@ test "sessions report and governor commands parse" {
     assert parse_err(args([])).contains("missing command")
 }
 
+test "build flags include opt-in critical pressure auto-cancel" {
+    match parse_args(args(["build", "--apk", "--priority", "low", "--auto-cancel-on-critical"]))?.command {
+        .Build { args } => {
+            assert args.priority == "low"
+            assert args.auto_cancel_on_critical
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["build", "--apk"]))?.command {
+        .Build { args } => assert !args.auto_cancel_on_critical,
+        _ => assert false,
+    }
+}
+
+test "reference CLI commands parse plan logs daemon scheduler toolchain hardware verify" {
+    assert parse_args(args(["info"]))?.command is .Info
+    assert parse_args(args(["status"]))?.command is .Status
+    match parse_args(args(["analyze", "--workspace", "/w", "--framework", "expo"]))?.command {
+        .Analyze { workspace, framework } => {
+            assert workspace is .Some("/w")
+            assert framework is .Some("expo")
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["plan", "--aab", "--debug", "--flavor", "prod", "--framework", "kotlin", "--workspace", "/w", "--json", "--explain"]))?.command {
+        .Plan { args } => {
+            assert args.artifact == "aab"
+            assert args.variant is .Some("debug")
+            assert args.flavor is .Some("prod")
+            assert args.framework is .Some("kotlin")
+            assert args.workspace is .Some("/w")
+            assert args.explain
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["plan", "--apk", "--aab"])).contains("only one of --apk or --aab")
+    assert parse_args(args(["sessions", "inspect", "s1"]))?.command is .SessionsInspect { id: "s1" }
+    assert parse_args(args(["sessions", "wait", "s1"]))?.command is .SessionsWait { id: "s1" }
+    assert parse_args(args(["governor", "status"]))?.command is .GovernorSnapshot
+    assert parse_args(args(["governor", "pressure"]))?.command is .GovernorSnapshot
+    assert parse_args(args(["scheduler", "status"]))?.command is .SchedulerStatus
+    assert parse_args(args(["scheduler", "queue"]))?.command is .SchedulerQueue
+    assert parse_args(args(["scheduler", "explain", "s1"]))?.command is .SchedulerInspect { id: "s1" }
+    match parse_args(args(["logs", "--session", "s1", "--tail", "50", "--follow"]))?.command {
+        .Logs { args } => {
+            assert args.session is .Some("s1")
+            assert args.tail is .Some(50)
+            assert args.follow
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["logs", "--tail", "0"])).contains("greater than zero")
+    assert parse_args(args(["toolchain", "list"]))?.command is .ToolchainReport { subject: .None }
+    assert parse_args(args(["toolchain", "inspect", "android"]))?.command is .ToolchainReport { subject: .Some("android") }
+    assert parse_args(args(["hardware", "pressure"]))?.command is .HardwareSnapshot { view: "pressure" }
+    assert parse_args(args(["daemon", "ping"]))?.command is .DaemonPing
+    assert parse_args(args(["daemon", "status"]))?.command is .DaemonStatus
+    assert parse_args(args(["daemon", "start"]))?.command is .DaemonStart
+    assert parse_args(args(["daemon", "stop"]))?.command is .DaemonStop
+    assert parse_args(args(["daemon", "restart"]))?.command is .DaemonRestart
+    assert parse_args(args(["verify", "/tmp/a.apk"]))?.command is .Verify { path: "/tmp/a.apk" }
+    assert parse_args(args(["artifacts", "verify", "/tmp/a.aab"]))?.command is .Verify { path: "/tmp/a.aab" }
+    match parse_args(args(["tui", "--once"]))?.command {
+        .Top { args } => assert args.once,
+        _ => assert false,
+    }
+    match parse_args(args(["monitor", "--no-color"]))?.command {
+        .Top { args } => assert args.no_color,
+        _ => assert false,
+    }
+    assert parse_err(args(["daemon", "bogus"])).contains("unknown daemon subcommand")
+    assert parse_err(args(["toolchain", "inspect"])).contains("requires NAME")
+}
+
 test "socket resolution precedence and defaults" {
     assert resolve_socket(.None, .Some("/s.sock"), .Some("/env"), .Some("/home")) == .Some("/s.sock")
     assert resolve_socket(.Some("/h"), .None, .Some("/env"), .Some("/home")) == .Some("/h/run/coordinator.sock")
