@@ -185,20 +185,57 @@ Commands implemented per `docs/CLI-SPEC.md`:
 
 ```sh
 hope doctor
+hope info
+hope status
+hope analyze [--workspace PATH] [--framework NAME]
+hope plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] \
+          [--framework NAME] [--workspace PATH] [--explain]
 hope build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] \
-           [--priority low|normal|high|critical] [--workspace PATH]
-hope sessions list
-hope sessions pause SESSION_ID
-hope sessions resume SESSION_ID
-hope sessions cancel SESSION_ID
+           [--priority low|normal|high|critical] [--workspace PATH] \
+           [--auto-cancel-on-critical]
+hope sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID
 hope report SESSION_ID [--format json|text]
-hope governor snapshot
+hope governor snapshot|status|pressure
 hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
                   [--safety-reserve SIZE] [--disk-reserve SIZE]
+hope scheduler status|queue|inspect ID|explain ID
+hope logs [--session ID] [--tail N] [--follow]
+hope toolchain list|detect|check|inspect NAME
+hope hardware info|capabilities|pressure
+hope daemon start|stop|restart|status|inspect|ping
+hope verify PATH
+hope artifacts verify PATH
+hope top|tui|monitor [--refresh-ms N] [--once] [--no-color]
+hope cache stats|clear
 ```
 
-- `doctor` connects, performs `hello`, calls `governor.snapshot`, and prints one
-  JSON object `{ok, socket, hello, governor}` to stdout.
+- `doctor` connects, performs `hello`, calls `governor.snapshot` and
+  `toolchain.report`, and prints one JSON object to stdout.
+- `info` returns `{ok, kind:"info", socket, hello, governor, toolchain}`;
+  `status` returns the `report.get` summary.
+- `plan` / `analyze` call read-only `project.plan` (same adapter + toolchain
+  planning as `build`, no session created); `--debug`/`--release` select
+  variant and `--project` is accepted as an alias for `--workspace`.
+- `sessions inspect` is `report.get` for a session; `sessions wait` polls
+  `session.status` and exits with the build terminal contract (0/4/5/6).
+- `governor status`/`pressure` are aliases for `governor snapshot`.
+- `scheduler status` prints the summary; `scheduler queue` lists QUEUED
+  sessions; `scheduler inspect`/`explain` print the session report.
+- `logs` prints the latest or `--session` report (bounded logs/events) and
+  `--follow` repeats at 1s; `--tail N` is validated and the coordinator's
+  bounded log view is returned (server already caps at `log-max-lines/bytes`).
+- `toolchain ...` returns `toolchain.report`; `hardware` wraps
+  `governor.snapshot` under its `view` label.
+- `daemon ping/status/inspect` report coordinator reachability/hello/info;
+  `daemon start` spawns a detached coordinator (detected SDK + policy worker,
+  long idle grace); `daemon stop` sends SIGTERM to the hello-reported pid and
+  waits for the socket to disappear; `daemon restart` returns one merged JSON
+  object with `stopped`, `started`, `pid`, `socket`, `stop`, `start`.
+- `verify PATH` / `artifacts verify PATH` call `artifact.verify` (official
+  `apksigner`/`jarsigner`); verification rejection exits 5, missing toolchain 3.
+- `build --auto-cancel-on-critical` stores the session opt-in flag for the
+  coordinator's Critical-pressure low-priority auto-cancel policy; it has no
+  effect unless the coordinator runs with `--critical-autocancel-grace-ms > 0`.
 - `build` submits `session.submit` with canonical/absolute workspace (default
   current directory), artifact (default `apk`), priority, mode and optional
   variant. Foreground mode polls `session.status` every 200 ms until terminal.

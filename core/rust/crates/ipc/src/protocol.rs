@@ -53,6 +53,8 @@ pub const METHOD_CACHE_STATS: &str = "cache.stats";
 pub const METHOD_CACHE_CLEAR: &str = "cache.clear";
 pub const METHOD_REPORT_GET: &str = "report.get";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const METHOD_PROJECT_PLAN: &str = "project.plan";
+pub const METHOD_ARTIFACT_VERIFY: &str = "artifact.verify";
 
 /// Public request methods handled by the coordinator.
 pub const REQUEST_METHODS: &[&str] = &[
@@ -70,6 +72,8 @@ pub const REQUEST_METHODS: &[&str] = &[
     METHOD_CACHE_CLEAR,
     METHOD_REPORT_GET,
     METHOD_EVENTS_SUBSCRIBE,
+    METHOD_PROJECT_PLAN,
+    METHOD_ARTIFACT_VERIFY,
 ];
 
 /// Methods that turn a connection into an event stream after the reply.

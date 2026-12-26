@@ -36,7 +36,7 @@ use hope_adapters::{
     PlanRequest,
 };
 use hope_artifact::{verify_artifacts, ArtifactKind, VerificationConfig};
-use hope_governor::GovernorSnapshot;
+use hope_governor::{GovernorSnapshot, PressureState};
 use hope_ipc::protocol::codes;
 use hope_process::{
     descendants_of, group_members, process_rss_bytes, ExitInfo, OwnedProcess, SpawnSpec, StdioMode,
@@ -80,6 +80,10 @@ pub struct EngineOptions {
     pub policy_max_retries: u32,
     pub policy_retry_backoff: Duration,
     pub poll_interval: Duration,
+    /// Opt-in Critical-pressure auto-cancel grace; zero disables it. Only
+    /// sessions with spec.auto_cancel_on_critical=true and priority=low are
+    /// eligible; high/normal and non-opted-in sessions are never cancelled.
+    pub critical_autocancel_grace: Duration,
 }
 
 impl Default for EngineOptions {
@@ -91,6 +95,7 @@ impl Default for EngineOptions {
             policy_max_retries: 3,
             policy_retry_backoff: Duration::from_millis(200),
             poll_interval: Duration::from_millis(25),
+            critical_autocancel_grace: Duration::ZERO,
         }
     }
 }
@@ -99,6 +104,7 @@ pub struct BuildHandle {
     #[allow(dead_code)]
     session_id: String,
     cancel_requested: AtomicBool,
+    cancel_reason: Mutex<Option<String>>,
     state: Mutex<BuildHandleState>,
     cv: Condvar,
 }
@@ -115,6 +121,7 @@ impl BuildHandle {
         Arc::new(BuildHandle {
             session_id: session_id.to_string(),
             cancel_requested: AtomicBool::new(false),
+            cancel_reason: Mutex::new(None),
             state: Mutex::new(BuildHandleState {
                 done: false,
                 cleanup: None,
@@ -125,8 +132,26 @@ impl BuildHandle {
     }
 
     pub fn request_cancel(&self) {
+        self.request_cancel_with_reason("user_cancel");
+    }
+
+    pub fn request_cancel_with_reason(&self, reason: &str) {
+        {
+            let mut slot = self.cancel_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason.to_string());
+            }
+        }
         self.cancel_requested.store(true, Ordering::SeqCst);
         self.cv.notify_all();
+    }
+
+    pub fn cancel_reason(&self) -> String {
+        self.cancel_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "user_cancel".to_string())
     }
 
     pub fn is_cancel_requested(&self) -> bool {
@@ -491,6 +516,7 @@ fn scheduler_loop(engine: Weak<Engine>, core: Arc<Core>, options: EngineOptions)
     let mut failures: u32 = 0;
     let mut next_retry: Option<Instant> = None;
     let mut fallback_installed = false;
+    let mut critical_since: Option<Instant> = None;
 
     loop {
         let Some(engine_arc) = engine.upgrade() else {
@@ -498,6 +524,32 @@ fn scheduler_loop(engine: Weak<Engine>, core: Arc<Core>, options: EngineOptions)
         };
         if engine_arc.is_shutdown() {
             break;
+        }
+
+        // 0. Opt-in Critical-pressure low-priority auto-cancel after grace.
+        // The governor's own hysteresis drives transitions; this timer only
+        // runs while the authoritative snapshot pressure is Critical.
+        if core.governor().snapshot().pressure == PressureState::Critical {
+            let since = *critical_since.get_or_insert_with(Instant::now);
+            if !options.critical_autocancel_grace.is_zero()
+                && since.elapsed() >= options.critical_autocancel_grace
+            {
+                let grace_ms = options.critical_autocancel_grace.as_millis() as u64;
+                let cancelled = core.auto_cancel_low_sessions(now_ms(), grace_ms);
+                if !cancelled.is_empty() {
+                    let _ = emit_global(
+                        &core,
+                        "governor.pressure_autocancel",
+                        json!({
+                            "reason": "pressure_autocancel",
+                            "grace_ms": grace_ms,
+                            "sessions": cancelled,
+                        }),
+                    );
+                }
+            }
+        } else {
+            critical_since = None;
         }
 
         // 1. Ensure the configured policy worker is running (bounded retries).
@@ -1228,6 +1280,7 @@ fn finalize_cancellation(
     readers: Vec<JoinHandle<()>>,
     row_id: i64,
     pid: i32,
+    reason: &str,
 ) -> BuildOutcome {
     let cancel = core.cancel_settings();
     let report = process.cancel_with(cancel.graceful, cancel.kill_wait);
@@ -1271,7 +1324,7 @@ fn finalize_cancellation(
         reserved_memory,
         confirmed,
         remaining,
-        "user_cancel",
+        reason,
     )
 }
 
@@ -1487,6 +1540,7 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
             readers,
             row_id,
             pid,
+            &handle.cancel_reason(),
         );
     }
 

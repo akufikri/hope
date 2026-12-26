@@ -273,6 +273,7 @@ fn run() -> ExitCode {
             policy_max_retries: config.policy_max_retries,
             policy_retry_backoff: Duration::from_millis(200),
             poll_interval: Duration::from_millis(25),
+            critical_autocancel_grace: config.critical_autocancel_grace,
         },
     );
 

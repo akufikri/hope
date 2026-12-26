@@ -13,7 +13,8 @@ use hope_adapters::{detect_rn_expo, plan_build, resolve_toolchain, PlanRequest, 
 use hope_coordinator::core::{CancelSettings, Core, CoreOptions};
 use hope_coordinator::engine::{Engine, EngineOptions};
 use hope_coordinator::{PolicyCandidate, PolicyEngine, RustFallbackPolicy};
-use hope_governor::{CapacityInputs, Governor, GovernorConfig, ReservationRequest};
+use hope_governor::{CapacityInputs, Governor, GovernorConfig, PressureSample, PressureState, ReservationRequest};
+use hope_telemetry::MemoryPressureLevel;
 use hope_ipc::{codes, Handler, HandlerOutcome, Request, RpcError};
 use hope_process::live_identity;
 use hope_state::{Journal, SessionRecord, SessionState};
@@ -692,6 +693,7 @@ fn worker_options(script: &str, fallback: bool, retries: u32) -> EngineOptions {
         policy_max_retries: retries,
         policy_retry_backoff: Duration::from_millis(60),
         poll_interval: Duration::from_millis(20),
+        critical_autocancel_grace: Duration::ZERO,
     }
 }
 
@@ -854,6 +856,7 @@ fn policy_worker_hello_timeout_closes_admission() {
         policy_max_retries: 0,
         policy_retry_backoff: Duration::from_millis(50),
         poll_interval: Duration::from_millis(20),
+        critical_autocancel_grace: Duration::ZERO,
     };
     h.start_engine(options);
     wait_until(
@@ -899,4 +902,181 @@ fn build_logs_are_bounded_and_redact_known_secret_values() {
         .lines
         .iter()
         .all(|l| !l.contains("supersecret-token-value")));
+}
+
+fn submit_opts(h: &Harness, id: &str, ws: &str, priority: &str, auto_cancel: bool) -> String {
+    let value = h
+        .call(
+            id,
+            "session.submit",
+            json!({
+                "workspace": ws,
+                "artifact": "apk",
+                "priority": priority,
+                "auto_cancel_on_critical": auto_cancel,
+            }),
+        )
+        .unwrap();
+    value["session"]["id"].as_str().unwrap().to_string()
+}
+
+fn drive_pressure(core: &Core, level: MemoryPressureLevel, target: PressureState) {
+    let sample = PressureSample {
+        os_level: Some(level),
+        available_bytes: None,
+        total_bytes: None,
+        swap_used_bytes: None,
+    };
+    for _ in 0..40 {
+        let update = core.observe_pressure(sample.clone()).unwrap();
+        if update.state == target {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!(
+        "pressure did not reach {target:?}; current {:?}",
+        core.governor().snapshot().pressure
+    );
+}
+
+fn wait_running(h: &Harness, sid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let session = h.journal.get_session(sid).unwrap().unwrap();
+        if session.state == SessionState::Running {
+            return;
+        }
+        if session.state.is_terminal() {
+            let events = h.events(sid);
+            panic!("session {sid} became {}; events={:?} logs={:?}", session.state, events.iter().map(|e| (&e.kind, &e.payload)).collect::<Vec<_>>(), h.core.log_view(sid).lines);
+        }
+        if Instant::now() >= deadline {
+            let events = h.events(sid);
+            panic!("session {sid} did not reach RUNNING (state={}); events={:?}", session.state, events.iter().map(|e| (&e.kind, &e.payload)).collect::<Vec<_>>());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn critical_pressure_autocancels_only_opted_in_low_priority_after_grace() {
+    let h = Harness::new(16 * 1024 * 1024 * 1024, Some(8), overrides());
+    let ws_low = h.workspace_with_marker("low-opt", ".fixture-slow");
+    let ws_plain = h.workspace_with_marker("low-plain", ".fixture-slow");
+    let ws_normal = h.workspace_with_marker("normal-opt", ".fixture-slow");
+    let ws_high = h.workspace_with_marker("high-opt", ".fixture-slow");
+    // Seed a small known profile so all four slow builds can run concurrently.
+    let project = detect_rn_expo(Path::new(&ws_high), None).unwrap();
+    let toolchain = resolve_toolchain(Path::new(&ws_high), &overrides()).unwrap();
+    let plan = plan_build(
+        &project,
+        &PlanRequest { artifact: "apk".into(), variant: None, flavor: None },
+        &toolchain,
+    )
+    .unwrap();
+    h.journal
+        .upsert_profile(&plan.fingerprint, 100 * 1024 * 1024, 100)
+        .unwrap();
+    let mut options = EngineOptions::default();
+    options.critical_autocancel_grace = Duration::from_millis(200);
+    h.start_engine(options);
+    let low = submit_opts(&h, "low-opt", &ws_low, "low", true);
+    let low_plain = submit_opts(&h, "low-plain", &ws_plain, "low", false);
+    let normal = submit_opts(&h, "normal-opt", &ws_normal, "normal", true);
+    let high = submit_opts(&h, "high-opt", &ws_high, "high", true);
+    for sid in [&low, &low_plain, &normal, &high] {
+        wait_running(&h, sid);
+    }
+
+    drive_pressure(&h.core, MemoryPressureLevel::Critical, PressureState::Critical);
+    // Before grace expires nothing is cancelled.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        h.journal.get_session(&low).unwrap().unwrap().state,
+        SessionState::Running,
+        "grace period must elapse before auto-cancel"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let session = h.journal.get_session(&low).unwrap().unwrap();
+        if session.state.is_terminal() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("opted-in low session was not auto-cancelled: {session:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let session = h.journal.get_session(&low).unwrap().unwrap();
+    assert_eq!(session.state, SessionState::Cancelled, "session={session:?}");
+    let events = h.events(&low);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "session.auto_cancel_requested"
+                && e.payload["reason"] == "pressure_autocancel"),
+        "auto-cancel request event missing: {:?}",
+        events.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    let transitions = Harness::state_transitions(&events);
+    assert!(
+        transitions.contains(&("RUNNING".into(), "CANCELLING".into())),
+        "transitions: {transitions:?}"
+    );
+    assert!(
+        transitions.contains(&("CANCELLING".into(), "CANCELLED".into())),
+        "transitions: {transitions:?}"
+    );
+    let process_exited = events
+        .iter()
+        .find(|e| e.kind == "process.exited" && e.payload["cancelled"] == true)
+        .expect("cancelled process.exited event");
+    assert_eq!(process_exited.payload["cleanup_confirmed"], true);
+    assert!(!events.iter().any(|e| e.kind == "artifact.verification"));
+
+    // Other sessions remain RUNNING: non-opted-in low, opted-in normal, opted-in high.
+    for sid in [&low_plain, &normal, &high] {
+        let state = h.journal.get_session(sid).unwrap().unwrap().state;
+        assert_eq!(state, SessionState::Running, "sid={sid} must not be auto-cancelled");
+    }
+    // No orphaned auto-cancelled build process remains.
+    let global = h.journal.events_after(0, None, 500).unwrap().events;
+    assert!(global
+        .iter()
+        .any(|e| e.kind == "governor.pressure_autocancel"));
+}
+
+#[test]
+fn critical_pressure_recovery_before_grace_cancels_nothing() {
+    let h = Harness::default_harness();
+    let mut options = EngineOptions::default();
+    options.critical_autocancel_grace = Duration::from_millis(600);
+    h.start_engine(options);
+    let ws = h.workspace_with_marker("recover", ".fixture-slow");
+    let sid = submit_opts(&h, "recover-opt", &ws, "low", true);
+    wait_running(&h, &sid);
+
+    drive_pressure(&h.core, MemoryPressureLevel::Critical, PressureState::Critical);
+    std::thread::sleep(Duration::from_millis(120));
+    drive_pressure(&h.core, MemoryPressureLevel::Normal, PressureState::Normal);
+    std::thread::sleep(Duration::from_millis(800));
+    let state = h.journal.get_session(&sid).unwrap().unwrap().state;
+    assert_eq!(state, SessionState::Running, "recovery before grace must cancel nothing");
+
+    // Opt-in pressure flag disabled (zero grace) also never cancels.
+    h.stop_engine();
+    let h2 = Harness::default_harness();
+    h2.start_engine(EngineOptions::default());
+    let ws2 = h2.workspace_with_marker("disabled", ".fixture-slow");
+    let sid2 = submit_opts(&h2, "disabled-opt", &ws2, "low", true);
+    wait_running(&h2, &sid2);
+    drive_pressure(&h2.core, MemoryPressureLevel::Critical, PressureState::Critical);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        h2.journal.get_session(&sid2).unwrap().unwrap().state,
+        SessionState::Running,
+        "auto-cancel must stay disabled when grace is 0"
+    );
 }
