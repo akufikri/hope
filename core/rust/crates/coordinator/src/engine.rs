@@ -21,8 +21,9 @@
 //! with bounded escalation. Every transition/event is journaled.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -792,6 +793,183 @@ fn plan_for_session(core: &Core, session: &SessionRecord) -> Result<BuildPlan, (
     .map_err(|e| (e.code().to_string(), e.to_string()))
 }
 
+const CACHE_SKIP_DIRS: &[&str] = &[".git", ".gradle", "build", "node_modules", ".idea", ".cxx"];
+const CACHE_MAX_FILES: u64 = 5_000;
+const CACHE_MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+
+struct HashWalk {
+    files: u64,
+    bytes: u64,
+}
+
+fn hash_workspace_tree(
+    root: &Path,
+    rel: &Path,
+    hasher: &mut blake3::Hasher,
+    walk: &mut HashWalk,
+) -> Option<()> {
+    let mut entries: Vec<_> = fs::read_dir(root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let meta = fs::symlink_metadata(entry.path()).ok()?;
+        if meta.file_type().is_symlink() {
+            // Symlinks make the input manifest ambiguous; mark uncacheable.
+            return None;
+        }
+        let child_rel = rel.join(&name);
+        if meta.is_dir() {
+            if CACHE_SKIP_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            hasher.update(b"D");
+            hasher.update(child_rel.to_string_lossy().as_bytes());
+            hasher.update(&[0]);
+            hash_workspace_tree(&entry.path(), &child_rel, hasher, walk)?;
+        } else if meta.is_file() {
+            walk.files += 1;
+            walk.bytes = walk.bytes.saturating_add(meta.len());
+            if walk.files > CACHE_MAX_FILES || walk.bytes > CACHE_MAX_HASH_BYTES {
+                return None;
+            }
+            hasher.update(b"F");
+            hasher.update(child_rel.to_string_lossy().as_bytes());
+            hasher.update(&[0]);
+            let mut file = fs::File::open(entry.path()).ok()?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hasher.update(&[0xff]);
+        }
+    }
+    Some(())
+}
+
+fn list_dir_names(path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(path)
+        .map(|rows| {
+            rows.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn wrapper_properties_digest(plan: &BuildPlan) -> Option<String> {
+    for candidate in [
+        plan.android_dir.join("gradle/wrapper/gradle-wrapper.properties"),
+        plan.workspace.join("gradle/wrapper/gradle-wrapper.properties"),
+    ] {
+        if let Ok(bytes) = fs::read(&candidate) {
+            return Some(hope_cache::digest_bytes(&bytes));
+        }
+    }
+    None
+}
+
+fn cache_inputs(plan: &BuildPlan) -> Option<Value> {
+    let mut hasher = blake3::Hasher::new();
+    let mut walk = HashWalk { files: 0, bytes: 0 };
+    let root = fs::canonicalize(&plan.workspace).ok()?;
+    hash_workspace_tree(&root, Path::new(""), &mut hasher, &mut walk)?;
+    let workspace_digest = format!("b3-{}", hasher.finalize().to_hex());
+    let mut env_allow = Map::new();
+    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "GRADLE_OPTS", "HOPE_GRADLE_OPTS"] {
+        if let Some(val) = std::env::var_os(key) {
+            env_allow.insert(key.to_string(), json!(val.to_string_lossy()));
+        }
+    }
+    let sdk = &plan.toolchain.android_sdk;
+    let inputs = json!({
+        "schema": "hope-verified-artifact-v1",
+        "adapter": plan.adapter,
+        "adapter_version": plan.adapter_version,
+        "framework": plan.framework,
+        "artifact": plan.artifact,
+        "variant": plan.variant,
+        "flavor": plan.flavor,
+        "application_id": plan.application_id,
+        "abis": plan.abis,
+        "task": plan.task,
+        "profile_fingerprint": plan.fingerprint,
+        "workspace_digest": workspace_digest,
+        "workspace_files": walk.files,
+        "workspace_bytes": walk.bytes,
+        "wrapper_properties_digest": wrapper_properties_digest(plan),
+        "sdk_build_tools": list_dir_names(&sdk.join("build-tools")),
+        "sdk_platforms": list_dir_names(&sdk.join("platforms")),
+        "env_allowlist": env_allow,
+    });
+    Some(inputs)
+}
+
+/// Safe MVP cache integration point: store verified artifact bytes after a
+/// successful build/verification, keyed by the declared input manifest. The
+/// cache is never used to skip or bypass Gradle execution because Gradle tasks
+/// are opaque/non-hermetic; hits/misses are audited via `cache.artifact` events.
+fn store_verified_artifact(core: &Core, plan: &BuildPlan, path: &Path, session_id: &str) {
+    let Some(cache) = core.cache() else { return };
+    let Some(inputs) = cache_inputs(plan) else { return };
+    let key = hope_cache::derive_key(&inputs);
+    let now = now_ms();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return,
+    };
+    let max_bytes = cache.max_bytes();
+    let leased = cache.acquire_lease(&key, session_id, 60_000, now).is_ok();
+    let mut hit = false;
+    let mut tampered = false;
+    match cache.get_bytes(&key, now) {
+        Ok(Some(_)) => hit = true,
+        Ok(None) => {}
+        Err(hope_cache::CacheError::DigestMismatch { .. }) => tampered = true,
+        Err(_) => {
+            if leased {
+                let _ = cache.release_lease(&key, session_id);
+            }
+            return;
+        }
+    }
+    let mut stored = false;
+    if !hit && bytes.len() as u64 <= max_bytes {
+        if cache.put_bytes(&key, &bytes, now).is_ok() {
+            stored = true;
+        }
+    }
+    if leased {
+        let _ = cache.release_lease(&key, session_id);
+    }
+    let pressure = core.governor().snapshot().pressure;
+    let eviction = cache.enforce_capacity(pressure, now, 64).ok();
+    let evicted = eviction.as_ref().map(|r| r.evicted.len()).unwrap_or(0);
+    let eviction_refused = eviction.as_ref().map(|r| r.pressure_refused).unwrap_or(false);
+    let payload = json!({
+        "key": key,
+        "hit": hit,
+        "stored": stored,
+        "tampered": tampered,
+        "size_bytes": bytes.len(),
+        "max_bytes": max_bytes,
+        "evicted_entries": evicted,
+        "eviction_refused_by_pressure": eviction_refused,
+    });
+    if let Ok(record) = core.journal().append_event(Some(session_id), "cache.artifact", &payload, now) {
+        core.publish_record(record);
+    }
+}
+
 fn verification_config_for(core: &Core, plan: &BuildPlan) -> VerificationConfig {
     let overrides = core.toolchain_overrides();
     VerificationConfig {
@@ -1540,6 +1718,9 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 Ok((_session, event)) => {
                     core.publish_record(event);
                     drop(_guard);
+                    if let Some(first) = verified.first() {
+                        store_verified_artifact(core, &plan, &first.path, session_id);
+                    }
                     record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
                     BuildOutcome {
                         terminal: current_state(core, session_id),

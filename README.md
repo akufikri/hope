@@ -54,7 +54,7 @@ Hope Rust coordinator  (singleton per user, Unix domain socket, SQLite journal)
   - state journal, startup recovery, bounded/redacted logs
   - artifact verification (apksigner / jarsigner)
   - RN/Expo, Flutter and Kotlin adapters (detect -> plan -> discover artifacts)
-  - BLAKE3 content-addressed cache primitives (standalone)
+  - BLAKE3 content-addressed verified-artifact cache (opt-in archive; never bypasses Gradle)
         |
         v  framed stdio (protocol/policy-worker-v1.md)
 Blood policy worker  (hope_policy: pure scheduler proposals)
@@ -63,7 +63,7 @@ Blood policy worker  (hope_policy: pure scheduler proposals)
 - **Rust core (`core/rust`)**: authoritative owner of reservations, processes,
   state, and the Unix socket. Crates: `hope-ipc`, `hope-telemetry`,
   `hope-process`, `hope-governor`, `hope-state`, `hope-adapters`,
-  `hope-artifact`, `hope-cache`, `hope-coordinator` (plus `hope-client`).
+  `hope-artifact`, `hope-cache`, `hope-coordinator` (plus `hope-client` and `hope-top`).
 - **Blood core (`core/blood`)**: pure demand planner (`hope_planner`), pure
   admission scheduler (`hope_scheduler`), framed stdio policy worker
   (`hope-policy`), and the `hope` CLI (`hope`).
@@ -102,6 +102,7 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
 ./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
 ./tests/e2e_top.sh           # hope top PTY/headless dashboard checks with fake toolchain
+./tests/e2e_cache.sh         # verified-artifact cache hit/miss/tamper/clear checks
 ```
 
 Run the coordinator and drive it with the client helper:
@@ -155,6 +156,8 @@ hope benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|
                [--seed N] [--cache-mode warm|cold] [--artifact apk|aab] \
                [--out DIR] [--dry-run]
 hope top [--refresh-ms N] [--once] [--no-color]
+hope cache stats
+hope cache clear
 ```
 
 `hope doctor` connects, calls `hello`, `governor.snapshot` and `toolchain.report`;
@@ -173,6 +176,10 @@ effective priority one step and reserves a 10% memory margin on profile-backed
 demands; `balanced` is unchanged; `turbo` promotes effective priority one step
 without shrinking demand. All modes preserve the governor safety reserve and
 original session spec values remain in reports/receipts.
+`hope cache stats|clear` reads/clears the optional verified-artifact cache
+(enabled with coordinator `--cache-max-mb N --cache-dir PATH`, default disabled
+`0`). `report.get` summary includes cache stats/limits.
+
 `hope benchmark` invokes the reproducible harness in `benchmarks/harness.py`
 (see [`benchmarks/README.md`](benchmarks/README.md)); `--dry-run` prints the
 plan without toolchain access, and build/artifact failures return exit 4.
@@ -250,8 +257,13 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   Kotlin builds are not supported yet.
 - **macOS-first:** telemetry is macOS-only; non-macOS returns an honest
   all-unknown stub. Linux code paths compile by inspection but are untested.
-- **Cache standalone:** `hope-cache` BLAKE3 CAS primitives exist but are not
-  wired into Gradle execution; Gradle's own caches remain the MVP cache.
+- **Cache scope decision:** `hope-cache` BLAKE3 CAS is wired as an opt-in
+  verified-artifact archive (`--cache-max-mb`, `--cache-dir`, `cache.stats/
+  clear`, `cache.artifact` events). It never skips/bypasses Gradle execution
+  because Gradle tasks are opaque/non-hermetic; changed workspace/toolchain/
+  spec inputs invalidate keys, tampered objects fail closed and are repaired,
+  leases block eviction, and eviction only runs at Normal pressure. See
+  [`core/rust/crates/cache/README.md`](core/rust/crates/cache/README.md).
 - **Governor:** no automatic cancellation at Critical pressure (admission
   closes and reports maintenance deferred); disk admission is re-checked at
   reservation time, not a durable reservation.
@@ -275,8 +287,8 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   H02 (B0-B4, two-warm-rn/single-warm-rn, raw JSONL + summary); measured H13
   results and the H14 private alpha are not published yet. Disk I/O and energy
   are reported as null until a probe supplies them.
-- **Not implemented yet:** Linux/procfs telemetry, Windows support, H16 cache
-  wiring into builds, and the H13/H14 release gates.
+- **Not implemented yet:** Linux/procfs telemetry, Windows support, and the
+  H13/H14 release gates.
 
 ## Contributing workflow
 

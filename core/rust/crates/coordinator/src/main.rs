@@ -170,6 +170,31 @@ fn run() -> ExitCode {
         }
     }
 
+    let cache = if config.cache_max_bytes > 0 {
+        match hope_cache::Cache::open(&config.cache_dir, Arc::clone(&journal), config.cache_max_bytes) {
+            Ok(cache) => {
+                match cache.recover_staging() {
+                    Ok(recovery) => log(format!(
+                        "cache enabled at {} (max {} MiB, recovery: {} staging, {} metadata)",
+                        config.cache_dir.display(),
+                        config.cache_max_bytes / (1024 * 1024),
+                        recovery.staging_files_removed,
+                        recovery.missing_objects_removed
+                    )),
+                    Err(e) => log(format!("cache recovery warning: {e}")),
+                }
+                Some(Arc::new(cache))
+            }
+            Err(e) => {
+                log(format!("cannot open cache {}: {e}", config.cache_dir.display()));
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        log("cache disabled (--cache-max-mb 0)");
+        None
+    };
+
     let telemetry_snapshot = hope_telemetry::sample(&config.state_dir);
     let governor_config = governor_config_from(&config);
     let capacity_inputs = capacity_inputs_from_telemetry(&telemetry_snapshot);
@@ -192,6 +217,7 @@ fn run() -> ExitCode {
             log_max_lines: config.log_max_lines,
             log_max_bytes: config.log_max_bytes,
             log_secrets: Vec::new(),
+            cache: cache.clone(),
         },
     ));
 

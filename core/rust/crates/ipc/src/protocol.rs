@@ -49,6 +49,8 @@ pub const METHOD_SESSION_CANCEL: &str = "session.cancel";
 pub const METHOD_GOVERNOR_SNAPSHOT: &str = "governor.snapshot";
 pub const METHOD_GOVERNOR_SET: &str = "governor.set";
 pub const METHOD_TOOLCHAIN_REPORT: &str = "toolchain.report";
+pub const METHOD_CACHE_STATS: &str = "cache.stats";
+pub const METHOD_CACHE_CLEAR: &str = "cache.clear";
 pub const METHOD_REPORT_GET: &str = "report.get";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
 
@@ -64,6 +66,8 @@ pub const REQUEST_METHODS: &[&str] = &[
     METHOD_GOVERNOR_SNAPSHOT,
     METHOD_GOVERNOR_SET,
     METHOD_TOOLCHAIN_REPORT,
+    METHOD_CACHE_STATS,
+    METHOD_CACHE_CLEAR,
     METHOD_REPORT_GET,
     METHOD_EVENTS_SUBSCRIBE,
 ];

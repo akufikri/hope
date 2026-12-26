@@ -106,6 +106,7 @@ impl Harness {
                 log_max_lines: 400,
                 log_max_bytes: 64 * 1024,
                 log_secrets: vec!["supersecret-token-value".to_string()],
+                cache: None,
             },
         ));
         Harness {

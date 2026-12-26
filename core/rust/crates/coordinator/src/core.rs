@@ -16,15 +16,16 @@ use serde_json::{json, Map, Value};
 use hope_adapters::{
     detect_project, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
 };
+use hope_cache::Cache;
 use hope_governor::{
     Governor, GovernorError, GovernorPolicyUpdate, PressureSample, PressureUpdate,
     ReservationRequest,
 };
 use hope_ipc::protocol::{
     codes, METHOD_EVENTS_SUBSCRIBE, METHOD_GOVERNOR_SET, METHOD_GOVERNOR_SNAPSHOT, METHOD_HELLO,
-    METHOD_REPORT_GET, METHOD_SESSION_CANCEL, METHOD_SESSION_LIST, METHOD_SESSION_PAUSE,
-    METHOD_SESSION_RESUME, METHOD_SESSION_STATUS, METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT,
-    PROTOCOL_VERSION,
+    METHOD_CACHE_CLEAR, METHOD_CACHE_STATS, METHOD_REPORT_GET, METHOD_SESSION_CANCEL,
+    METHOD_SESSION_LIST, METHOD_SESSION_PAUSE, METHOD_SESSION_RESUME, METHOD_SESSION_STATUS,
+    METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT, PROTOCOL_VERSION,
 };
 use hope_ipc::{Event, EventBus, EventFilter, Handler, HandlerOutcome, Request, RpcError, StreamReply};
 use hope_state::recovery::{reconcile_session_processes, ProcessReconciliation, RecoveryOptions};
@@ -69,7 +70,7 @@ pub const DEFAULT_VERIFICATION_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_LOG_MAX_LINES: usize = 400;
 pub const DEFAULT_LOG_MAX_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CoreOptions {
     pub coordinator_pid: u32,
     pub started_at_ms: u64,
@@ -83,6 +84,8 @@ pub struct CoreOptions {
     pub log_max_bytes: usize,
     /// Extra secret values to redact from build logs (env secrets are added automatically).
     pub log_secrets: Vec<String>,
+    /// Optional verified-artifact cache; `None` disables cache wiring.
+    pub cache: Option<Arc<Cache>>,
 }
 
 impl Default for CoreOptions {
@@ -97,6 +100,7 @@ impl Default for CoreOptions {
             log_max_lines: DEFAULT_LOG_MAX_LINES,
             log_max_bytes: DEFAULT_LOG_MAX_BYTES,
             log_secrets: Vec::new(),
+            cache: None,
         }
     }
 }
@@ -150,6 +154,7 @@ pub struct Core {
     toolchain: ToolchainOverrides,
     verification_timeout: Duration,
     log_secrets: Vec<String>,
+    cache: Option<Arc<Cache>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -314,6 +319,7 @@ impl Core {
             toolchain: options.toolchain,
             verification_timeout: options.verification_timeout,
             log_secrets,
+            cache: options.cache,
         }
     }
 
@@ -323,6 +329,39 @@ impl Core {
 
     pub fn governor(&self) -> &Arc<Governor> {
         &self.governor
+    }
+
+    pub fn cache(&self) -> Option<Arc<Cache>> {
+        self.cache.clone()
+    }
+
+    fn cache_report(&self) -> Value {
+        let Some(cache) = &self.cache else {
+            return json!({
+                "enabled": false,
+                "entries": 0,
+                "total_bytes": 0,
+                "max_bytes": 0,
+                "root": null,
+            });
+        };
+        match cache.stats() {
+            Ok(stats) => json!({
+                "enabled": true,
+                "entries": stats.entries,
+                "total_bytes": stats.total_bytes,
+                "max_bytes": stats.max_bytes,
+                "root": cache.root().display().to_string(),
+            }),
+            Err(e) => json!({
+                "enabled": true,
+                "entries": null,
+                "total_bytes": null,
+                "max_bytes": cache.max_bytes(),
+                "root": cache.root().display().to_string(),
+                "error": e.to_string(),
+            }),
+        }
     }
 
     pub fn touch_activity(&self, now_ms: u64) {
@@ -629,6 +668,8 @@ impl Core {
                 "governor.snapshot",
                 "governor.set",
                 "toolchain.report",
+                "cache.stats",
+                "cache.clear",
                 "events.subscribe",
                 "report.get",
                 "policy.rust-fallback",
@@ -1257,6 +1298,35 @@ impl Core {
         }))
     }
 
+    fn handle_cache_stats(&self) -> Result<Value, RpcError> {
+        Ok(self.cache_report())
+    }
+
+    fn handle_cache_clear(&self) -> Result<Value, RpcError> {
+        let Some(cache) = &self.cache else {
+            return Ok(json!({
+                "enabled": false,
+                "cleared": false,
+                "entries_removed": 0,
+                "bytes_freed": 0,
+                "skipped_leased": [],
+                "stats": self.cache_report(),
+            }));
+        };
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let report = cache.clear(now_ms()).map_err(|e| {
+            RpcError::new(e.code(), format!("cache clear failed: {e}"))
+        })?;
+        Ok(json!({
+            "enabled": true,
+            "cleared": true,
+            "entries_removed": report.evicted.len(),
+            "bytes_freed": report.bytes_freed,
+            "skipped_leased": report.skipped_leased,
+            "stats": self.cache_report(),
+        }))
+    }
+
     fn handle_report_get(&self, request: &Request) -> Result<Value, RpcError> {
         let now = now_ms();
         let session_id = optional_string(&request.params, "session_id", 128)?;
@@ -1329,6 +1399,7 @@ impl Core {
                 "engine": self.policy_name(),
                 "healthy": self.policy_healthy(),
             },
+            "cache": self.cache_report(),
             "cancel": {
                 "graceful_ms": self.cancel.graceful.as_millis() as u64,
                 "kill_wait_ms": self.cancel.kill_wait.as_millis() as u64,
@@ -1457,6 +1528,8 @@ impl Core {
             METHOD_GOVERNOR_SNAPSHOT => HandlerOutcome::Reply(self.handle_governor_snapshot()),
             METHOD_GOVERNOR_SET => HandlerOutcome::Reply(self.handle_governor_set(&request)),
             METHOD_TOOLCHAIN_REPORT => HandlerOutcome::Reply(Ok(crate::doctor::report(&self.toolchain))),
+            METHOD_CACHE_STATS => HandlerOutcome::Reply(self.handle_cache_stats()),
+            METHOD_CACHE_CLEAR => HandlerOutcome::Reply(self.handle_cache_clear()),
             METHOD_REPORT_GET => HandlerOutcome::Reply(self.handle_report_get(&request)),
             METHOD_EVENTS_SUBSCRIBE => HandlerOutcome::Stream(self.handle_subscribe(&request)),
             other => HandlerOutcome::Reply(Err(RpcError::new(
