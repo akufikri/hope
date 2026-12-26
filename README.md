@@ -218,7 +218,7 @@ original session spec values remain in reports/receipts.
 Opt-in Critical pressure auto-cancel requires BOTH coordinator
 `--critical-autocancel-grace-ms MS` (>0; default 0 disabled) and session opt-in
 `hope build --auto-cancel-on-critical`. After the grace period at authoritative
-Critical pressure, only RUNNING/VERIFYING `priority=low` or opted-in sessions
+Critical pressure, only RUNNING/VERIFYING `priority=low` sessions that opted in
 are cancelled (`session.auto_cancel_requested`,
 `governor.pressure_autocancel`, state reason `pressure_autocancel`); normal/
 high/non-opted-in sessions are untouched, pressure recovery before grace
