@@ -53,7 +53,7 @@ Result:
 {"server":"hope-coordinator","version":"0.1.0","protocol_version":1,
  "coordinator_pid":1234,"capabilities":["session.control","governor.snapshot",
  "events.subscribe","report.get","policy.rust-fallback","policy.worker",
- "adapter.rn-expo","artifact.verify"],
+ "adapter.rn-expo","adapter.flutter","adapter.kotlin","artifact.verify"],
  "policy":{"engine":"rust-fallback","healthy":true}}
 ```
 `policy.engine` is the configured Blood policy worker name (from its `hello`) when one is
@@ -69,8 +69,10 @@ Params:
 - `variant` (optional): build type; default `"release"`. Must be defined by the project's Gradle
   file (`release`, `debug`, or a declared build type).
 - `flavor` (optional): required when the project declares `productFlavors`; must match one.
-- `framework` (optional): `"auto"` (default), `"expo"`, `"react-native"`, `"rn-expo"`. Explicit
-  `expo`/`react-native` must match a dependency in `package.json`.
+- `framework` (optional): `"auto"` (default), `"expo"`, `"react-native"`, `"rn-expo"`, `"flutter"`,
+  `"kotlin"` (`"kotlin-android"` accepted). Explicit `expo`/`react-native` must match a dependency
+  in `package.json`; `flutter`/`kotlin` require their project markers. Auto-detection of multiple
+  project markers requires explicit selection.
 - `mode` (optional label), `toolchain_fingerprint` (optional label).
 
 Validation performed before any session is created:
@@ -78,11 +80,16 @@ Validation performed before any session is created:
 2. Duplicate `request_id` → returns existing session with `deduplicated: true`.
 3. Workspace lock: another non-terminal session on the same canonical workspace →
    `HOPE_WORKSPACE_BUSY` with `data.session_id`.
-4. RN/Expo adapter detection (read-only: no prebuild, no installs, no source mutation):
-   `HOPE_UNSUPPORTED_PROJECT` for non RN/Expo projects, missing `android/` or `android/gradlew`,
+4. Adapter detection (read-only: no prebuild, no installs, no source mutation):
+   `HOPE_UNSUPPORTED_PROJECT` for unsupported projects, missing `android/` or `android/gradlew`,
    non-executable/symlinked wrapper, unknown variant/flavor, missing flavor when flavors exist.
+   RN/Expo uses `package.json`; Flutter uses `pubspec.yaml` + generated `android/`; Kotlin uses a
+   root Gradle project (`gradlew` + `settings.gradle(.kts)` + `app/build.gradle(.kts)`).
+   Flutter plans `flutter build apk|appbundle --release --no-pub [--flavor F]`; Kotlin plans
+   `assemble/bundle[Flavor][Variant]` via the root wrapper.
 5. Toolchain resolution: `HOPE_TOOLCHAIN_MISSING` when Android SDK (platforms/android-*/android.jar),
-   JDK (`java`), or an explicitly configured verifier path is missing/invalid.
+   JDK (`java`), Flutter (`flutter`/`--flutter`/`$HOPE_FLUTTER` for Flutter projects), or an
+   explicitly configured verifier path is missing/invalid.
 
 Result:
 ```json

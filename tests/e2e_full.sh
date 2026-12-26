@@ -79,6 +79,7 @@ start_coord() { # start_coord <home> <memory-cap-mb> <safety-reserve-mb>
         --jdk-home "$JDK" \
         --apksigner "$APKSIGNER" \
         --jarsigner "$JARSIGNER" \
+        --flutter "$ROOT/fixtures/fake-toolchain/fake-flutter" \
         --policy-worker "$BLOOD_POLICY" \
         >"$home/coordinator.log" 2>&1 &
     COORD_PID=$!
@@ -239,6 +240,112 @@ AAB_PATH="$(printf '%s' "$VER_AAB" | jq -r '.payload.artifacts[0].path')"
 [ -f "$AAB_PATH" ] || fail "aab artifact missing: $AAB_PATH"
 grep -q '^AAB-VERIFIED' "$AAB_PATH" || fail "aab artifact marker wrong"
 pass "hope build --aab exits 0, SUCCEEDED, jarsigner verified artifact on disk"
+
+# Flutter APK + AAB builds (P1 adapter, fake flutter executable)
+WS_FLUTTER="$(copy_fixture flutter-app "$TMP/ws-flutter")"
+set +e
+(cd "$WS_FLUTTER" && "$BLOOD_CLI" --home "$HOME1" build --apk > "$TMP/flutter-apk.json" 2> "$TMP/flutter-apk.err")
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || fail "flutter build --apk exited $RC: $(cat "$TMP/flutter-apk.err")"
+jq -e '.session.state == "SUCCEEDED" and .session.spec.adapter == "flutter" and .session.spec.framework == "flutter"' "$TMP/flutter-apk.json" >/dev/null \
+    || fail "flutter apk build unexpected: $(cat "$TMP/flutter-apk.json")"
+VER_FAPK="$(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/flutter-apk.json")"
+[ "$(printf '%s' "$VER_FAPK" | jq -r '.payload.verified')" = "true" ] || fail "flutter apk verification failed: $VER_FAPK"
+[ "$(printf '%s' "$VER_FAPK" | jq -r '.payload.artifacts[0].verifier')" = "apksigner" ] || fail "flutter apk verifier"
+FAPK_PATH="$(printf '%s' "$VER_FAPK" | jq -r '.payload.artifacts[0].path')"
+grep -q '^PK-VALID-APK fixture flutter' "$FAPK_PATH" || fail "flutter apk artifact marker wrong: $FAPK_PATH"
+set +e
+(cd "$WS_FLUTTER" && "$BLOOD_CLI" --home "$HOME1" build --aab > "$TMP/flutter-aab.json" 2> "$TMP/flutter-aab.err")
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || fail "flutter build --aab exited $RC: $(cat "$TMP/flutter-aab.err")"
+VER_FAAB="$(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/flutter-aab.json")"
+[ "$(printf '%s' "$VER_FAAB" | jq -r '.payload.verified')" = "true" ] || fail "flutter aab verification failed: $VER_FAAB"
+[ "$(printf '%s' "$VER_FAAB" | jq -r '.payload.artifacts[0].verifier')" = "jarsigner" ] || fail "flutter aab verifier"
+FAAB_PATH="$(printf '%s' "$VER_FAAB" | jq -r '.payload.artifacts[0].path')"
+grep -q '^AAB-VERIFIED fixture flutter' "$FAAB_PATH" || fail "flutter aab artifact marker wrong: $FAAB_PATH"
+pass "Flutter adapter: hope build --apk/--aab exits 0, SUCCEEDED, artifacts verified (apksigner/jarsigner)"
+
+# Flutter unsigned artifact -> exit 5
+WS_FLUTTER_UNSIGNED="$(copy_fixture flutter-app "$TMP/ws-flutter-unsigned")"
+: > "$WS_FLUTTER_UNSIGNED/.fixture-unsigned"
+set +e
+(cd "$WS_FLUTTER_UNSIGNED" && "$BLOOD_CLI" --home "$HOME1" build --apk > "$TMP/flutter-unsigned.json" 2> "$TMP/flutter-unsigned.err")
+RC=$?
+set -e
+[ "$RC" -eq 5 ] || fail "flutter unsigned expected exit 5, got $RC: $(cat "$TMP/flutter-unsigned.err")"
+jq -e '.session.state == "FAILED"' "$TMP/flutter-unsigned.json" >/dev/null || fail "flutter unsigned state"
+jq -e '[.events[] | select(.type == "session.state_changed" and .payload.to == "FAILED")][-1].payload.error_code == "HOPE_VERIFY_FAILED"' "$TMP/flutter-unsigned.json" >/dev/null \
+    || fail "flutter unsigned error code"
+jq -e '[.events[].payload.to? // empty] | index("SUCCEEDED") | not' "$TMP/flutter-unsigned.json" >/dev/null || fail "flutter unsigned reached SUCCEEDED"
+pass "Flutter unsigned artifact: hope build --apk exits 5, FAILED HOPE_VERIFY_FAILED, never SUCCEEDED"
+
+# Kotlin Android APK + AAB builds (P1 adapter)
+WS_KOTLIN="$(copy_fixture kotlin-app "$TMP/ws-kotlin")"
+set +e
+(cd "$WS_KOTLIN" && "$BLOOD_CLI" --home "$HOME1" build --apk > "$TMP/kotlin-apk.json" 2> "$TMP/kotlin-apk.err")
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || fail "kotlin build --apk exited $RC: $(cat "$TMP/kotlin-apk.err")"
+jq -e '.session.state == "SUCCEEDED" and .session.spec.adapter == "kotlin" and .session.spec.framework == "kotlin"' "$TMP/kotlin-apk.json" >/dev/null \
+    || fail "kotlin apk build unexpected: $(cat "$TMP/kotlin-apk.json")"
+VER_KAPK="$(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/kotlin-apk.json")"
+[ "$(printf '%s' "$VER_KAPK" | jq -r '.payload.verified')" = "true" ] || fail "kotlin apk verification failed: $VER_KAPK"
+[ "$(printf '%s' "$VER_KAPK" | jq -r '.payload.artifacts[0].verifier')" = "apksigner" ] || fail "kotlin apk verifier"
+KAPK_PATH="$(printf '%s' "$VER_KAPK" | jq -r '.payload.artifacts[0].path')"
+grep -q '^PK-VALID-APK fixture kotlin' "$KAPK_PATH" || fail "kotlin apk marker wrong: $KAPK_PATH"
+set +e
+(cd "$WS_KOTLIN" && "$BLOOD_CLI" --home "$HOME1" build --aab > "$TMP/kotlin-aab.json" 2> "$TMP/kotlin-aab.err")
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || fail "kotlin build --aab exited $RC: $(cat "$TMP/kotlin-aab.err")"
+VER_KAAB="$(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/kotlin-aab.json")"
+[ "$(printf '%s' "$VER_KAAB" | jq -r '.payload.verified')" = "true" ] || fail "kotlin aab verification failed: $VER_KAAB"
+[ "$(printf '%s' "$VER_KAAB" | jq -r '.payload.artifacts[0].verifier')" = "jarsigner" ] || fail "kotlin aab verifier"
+KAAB_PATH="$(printf '%s' "$VER_KAAB" | jq -r '.payload.artifacts[0].path')"
+grep -q '^AAB-VERIFIED fixture kotlin' "$KAAB_PATH" || fail "kotlin aab marker wrong: $KAAB_PATH"
+pass "Kotlin adapter: hope build --apk/--aab exits 0, SUCCEEDED, artifacts verified (apksigner/jarsigner)"
+
+# Kotlin product flavors: explicit --flavor drives assembleFreeRelease
+WS_KOTLIN_FLAVOR="$(copy_fixture kotlin-app "$TMP/ws-kotlin-flavor")"
+python3 - "$WS_KOTLIN_FLAVOR/app/build.gradle.kts" <<'PYMOD'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+block = '''    productFlavors {
+        create("free") {
+            dimension = "tier"
+        }
+        create("paid") {
+            dimension = "tier"
+        }
+    }
+'''
+if "    buildTypes {" not in text:
+    raise SystemExit("buildTypes block missing")
+path.write_text(text.replace("    buildTypes {", block + "    buildTypes {", 1))
+PYMOD
+set +e
+(cd "$WS_KOTLIN_FLAVOR" && "$BLOOD_CLI" --home "$HOME1" build --apk > "$TMP/kotlin-missing-flavor.json" 2> "$TMP/kotlin-missing-flavor.err")
+RC=$?
+set -e
+[ "$RC" -eq 3 ] || fail "kotlin missing flavor expected exit 3, got $RC: $(cat "$TMP/kotlin-missing-flavor.err")"
+set +e
+(cd "$WS_KOTLIN_FLAVOR" && "$BLOOD_CLI" --home "$HOME1" build --apk --flavor free > "$TMP/kotlin-flavor.json" 2> "$TMP/kotlin-flavor.err")
+RC=$?
+set -e
+[ "$RC" -eq 0 ] || fail "kotlin flavored build exited $RC: $(cat "$TMP/kotlin-flavor.err")"
+jq -e '.session.state == "SUCCEEDED" and .session.spec.flavor == "free"' "$TMP/kotlin-flavor.json" >/dev/null || fail "kotlin flavor build state"
+VER_KFLAVOR="$(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/kotlin-flavor.json")"
+KFLAVOR_PATH="$(printf '%s' "$VER_KFLAVOR" | jq -r '.payload.artifacts[0].path')"
+case "$KFLAVOR_PATH" in
+    "$WS_KOTLIN_FLAVOR"/app/build/outputs/apk/free/release/app-free-release.apk) ;;
+    *) fail "kotlin flavored artifact path unexpected: $KFLAVOR_PATH" ;;
+esac
+grep -q '^PK-VALID-APK fixture kotlin.*assembleFreeRelease' "$KFLAVOR_PATH" || fail "kotlin flavored marker wrong: $KFLAVOR_PATH"
+pass "Kotlin product flavors: missing --flavor rejected (exit 3), --flavor free builds assembleFreeRelease and verifies free APK"
 
 # Gradle failure fixture -> exit 4
 WS_FAIL="$(copy_fixture rn-expo-app "$TMP/ws-fail")"

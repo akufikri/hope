@@ -49,7 +49,7 @@ Hope Rust coordinator  (singleton per user, Unix domain socket, SQLite journal)
   - telemetry (macOS sampling, honest null unknowns)
   - state journal, startup recovery, bounded/redacted logs
   - artifact verification (apksigner / jarsigner)
-  - RN/Expo adapter (detect -> Gradle plan -> discover artifacts)
+  - RN/Expo, Flutter and Kotlin adapters (detect -> plan -> discover artifacts)
   - BLAKE3 content-addressed cache primitives (standalone)
         |
         v  framed stdio (protocol/policy-worker-v1.md)
@@ -63,9 +63,10 @@ Blood policy worker  (hope_policy: pure scheduler proposals)
 - **Blood core (`core/blood`)**: pure demand planner (`hope_planner`), pure
   admission scheduler (`hope_scheduler`), framed stdio policy worker
   (`hope-policy`), and the `hope` CLI (`hope`).
-- **Adapter contract (`adapters/README.md`)**: read-only RN/Expo detection,
-  toolchain resolution, Gradle plan mapping, and artifact discovery; no source
-  mutation, no Expo prebuild, no installs.
+- **Adapter contract (`adapters/README.md`)**: read-only RN/Expo, Flutter and
+  Kotlin Android detection, toolchain resolution, build command planning, and
+  artifact discovery; no source mutation, no Expo prebuild, no `pub get`, no
+  installs.
 - **Protocols (`protocol/`)**: `ipc-v1.md` (local Unix-socket contract) and
   `policy-worker-v1.md` (framed stdio worker contract).
 
@@ -113,8 +114,11 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
 - macOS arm64 (primary verified environment)
 - Rust stable toolchain with `cargo` (built with `rustc 1.100.1` / `cargo 1.100.1`)
 - Blood compiler `0.0.23` on `PATH` for `core/blood` and `tests/e2e_full.sh`
-- Python 3 for the fake policy workers in `tests/e2e_core.sh`
+- Python 3 for the fake policy workers and fixture checks in the e2e harnesses
 - `jq` for the e2e harnesses
+- Flutter SDK executable on `PATH`, `$HOPE_FLUTTER`, or passed with `--flutter`
+  only when building Flutter projects (Kotlin Android projects use their root
+  `gradlew`; Hope never installs SDKs/toolchains)
 
 ## CLI usage
 
@@ -149,8 +153,8 @@ core/rust/          Rust workspace (IPC, telemetry, process, governor, state,
 core/blood/         Blood workspace (planner, scheduler, policy worker, CLI, spike)
 adapters/           Framework adapter contract and fixture notes
 protocol/           IPC v1 and policy-worker v1 protocol specifications
-fixtures/           Fake toolchain (SDK/JDK/apksigner/jarsigner), fake RN/Expo
-                    projects and fake policy workers
+fixtures/           Fake toolchain (SDK/JDK/flutter/apksigner/jarsigner), fake
+                    RN/Expo/Flutter/Kotlin projects and fake policy workers
 tests/              e2e_core.sh and e2e_full.sh end-to-end harnesses
 docs/               Local design documents (ignored by git in this repo state)
 ```
@@ -159,24 +163,30 @@ docs/               Local design documents (ignored by git in this repo state)
 
 Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
-- `cd core/rust && cargo build && cargo test`: 144 Rust tests pass.
+- `cd core/rust && cargo build && cargo test`: 149 Rust tests pass.
 - `cd core/blood && blood check && blood test --engine native`: 39/39 Blood
   tests pass.
 - `./tests/e2e_core.sh`: 12 PASS (real coordinator binary over Unix socket IPC,
   fake Gradle/SDK/JDK fixtures, fake policy workers).
-- `./tests/e2e_full.sh`: 19 PASS (real coordinator + real Blood policy worker +
-  real Blood CLI; covers doctor, APK/AAB builds, failure and verification exit
-  codes, cancellation, sessions/control, reports, concurrent admission under
-  capacity pressure, and crash/restart recovery).
+- `./tests/e2e_full.sh`: 23 PASS (real coordinator + real Blood policy worker +
+  real Blood CLI; covers doctor, RN/Expo/Flutter/Kotlin APK/AAB builds, flavors,
+  failure and verification exit codes, cancellation, sessions/control, reports,
+  concurrent admission under capacity pressure, and crash/restart recovery).
 
 All execution tests use the fake toolchain in `fixtures/`. No real Android
-SDK/JDK/Gradle toolchain has been exercised yet.
+SDK/JDK/Gradle/Flutter toolchain has been exercised yet.
 
 ## Current limits
 
-- **Fixtures only:** no real Android SDK/Gradle smoke; toolchain resolution
-  checks `platforms/*/android.jar` and JDK/verifier presence only. AAB
-  verification uses `jarsigner -verify -strict`; no bundletool validation.
+- **Fixtures only:** no real Android SDK/Gradle/Flutter smoke; toolchain
+  resolution checks `platforms/*/android.jar` and JDK/verifier presence only.
+  AAB verification uses `jarsigner -verify -strict`; no bundletool validation.
+- **Flutter adapter** builds release only (`flutter build apk|appbundle
+  --release --no-pub`, optional `--flavor`); debug/profile variants and native
+  Flutter-specific checks are not implemented. **Kotlin adapter** targets
+  single-app root Gradle projects (`gradlew` + `settings.gradle(.kts)` +
+  `app/build.gradle(.kts)`) with Kotlin plugin or `.kt` sources; multi-module
+  Kotlin builds are not supported yet.
 - **macOS-first:** telemetry is macOS-only; non-macOS returns an honest
   all-unknown stub. Linux code paths compile by inspection but are untested.
 - **Cache standalone:** `hope-cache` BLAKE3 CAS primitives exist but are not
@@ -198,8 +208,9 @@ SDK/JDK/Gradle toolchain has been exercised yet.
   admission unless the explicit Rust fallback flag is enabled.
 - **Planner/scheduler constants** (demand margins, priority weights, aging) are
   provisional heuristics, not benchmarked measurements.
-- **Not implemented yet:** `hope top`, `hope benchmark`, `governor set`,
-  Flutter/Kotlin adapters, Linux/procfs telemetry, Windows support, and a TUI.
+- **Not implemented yet:** `hope top` (TUI), `hope benchmark`, `governor set`,
+  Linux/procfs telemetry, Windows support, H16 cache wiring into builds, and
+  the P0 benchmark/private-alpha gates (H02/H13/H14).
 
 ## Contributing workflow
 

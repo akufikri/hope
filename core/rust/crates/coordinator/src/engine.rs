@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use hope_adapters::{
-    detect_rn_expo, discover_artifacts, plan_build, resolve_toolchain, snapshot_outputs, BuildPlan,
+    detect_project, discover_artifacts, plan_build, resolve_toolchain, snapshot_outputs, BuildPlan,
     PlanRequest,
 };
 use hope_artifact::{verify_artifacts, ArtifactKind, VerificationConfig};
@@ -734,7 +734,7 @@ fn plan_for_session(core: &Core, session: &SessionRecord) -> Result<BuildPlan, (
         .get("framework")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let project = detect_rn_expo(&workspace, framework.as_deref())
+    let project = detect_project(&workspace, framework.as_deref())
         .map_err(|e| (e.code().to_string(), e.to_string()))?;
     let toolchain = resolve_toolchain(&workspace, core.toolchain_overrides())
         .map_err(|e| (e.code().to_string(), e.to_string()))?;

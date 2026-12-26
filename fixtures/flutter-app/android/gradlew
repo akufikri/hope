@@ -1,0 +1,5 @@
+#!/bin/sh
+# Placeholder wrapper for Flutter fixture detection (the Flutter adapter
+# invokes `flutter build`, never this wrapper).
+echo "fixture flutter gradlew should not be invoked" >&2
+exit 99

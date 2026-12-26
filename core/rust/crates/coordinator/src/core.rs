@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use hope_adapters::{
-    detect_rn_expo, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
+    detect_project, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
 };
 use hope_governor::{
     Governor, GovernorError, PressureSample, PressureUpdate, ReservationRequest,
@@ -596,6 +596,8 @@ impl Core {
                 "policy.rust-fallback",
                 "policy.worker",
                 "adapter.rn-expo",
+                "adapter.flutter",
+                "adapter.kotlin",
                 "artifact.verify"
             ],
             "policy": {
@@ -693,7 +695,7 @@ impl Core {
         // Adapter validation (read-only): RN/Expo detection, toolchain
         // resolution and Gradle plan. Unsupported projects/variants and
         // missing toolchains fail before any session is created.
-        let project = detect_rn_expo(&canonical, framework.as_deref()).map_err(adapter_err)?;
+        let project = detect_project(&canonical, framework.as_deref()).map_err(adapter_err)?;
         let resolved_toolchain =
             resolve_toolchain(&canonical, &self.toolchain).map_err(adapter_err)?;
         let plan = plan_build(
