@@ -100,6 +100,7 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_core.sh          # Rust coordinator + socket IPC + fake policy worker
 ./tests/e2e_full.sh          # real coordinator + real Blood policy worker + Blood CLI
 ./tests/e2e_real_toolchain.sh # real Android SDK/JDK/Gradle builds (Kotlin + RN/Expo-style)
+./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
 ```
 
 Run the coordinator and drive it with the client helper:
@@ -147,6 +148,11 @@ hope report SESSION_ID [--format json|text]
 hope governor snapshot
 hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
                   [--safety-reserve SIZE] [--disk-reserve SIZE]
+hope benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|\
+                tuned-sequential|rust-only|blood-rust] \
+               [--workload single-warm-rn|two-warm-rn] [--repetitions N] \
+               [--seed N] [--cache-mode warm|cold] [--artifact apk|aab] \
+               [--out DIR] [--dry-run]
 ```
 
 `governor set` updates runtime admission caps atomically (binary sizes such as
@@ -154,7 +160,10 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
 unsafe change that would revoke reservations is rejected by the coordinator
 (`HOPE_REQUEST_INVALID`, CLI exit 2). The update is runtime-only and is not
 persisted across coordinator restarts.
-`hope top`/`benchmark` are intentionally unsupported and exit 2 rather than
+`hope benchmark` invokes the reproducible harness in `benchmarks/harness.py`
+(see [`benchmarks/README.md`](benchmarks/README.md)); `--dry-run` prints the
+plan without toolchain access, and build/artifact failures return exit 4.
+`hope top` is intentionally unsupported (P1) and exits 2 rather than
 fabricate results. Secret-looking flags (password, token, keystore,
 signing keys, etc.) are rejected before dispatch with exit 2; signing secrets
 are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
@@ -171,7 +180,8 @@ adapters/           Framework adapter contract and fixture notes
 protocol/           IPC v1 and policy-worker v1 protocol specifications
 fixtures/           Fake toolchain (SDK/JDK/flutter/apksigner/jarsigner), fake
                     RN/Expo/Flutter/Kotlin projects and fake policy workers
-tests/              e2e_core.sh and e2e_full.sh end-to-end harnesses
+benchmarks/         reproducible benchmark harness, probe and harness tests
+tests/              e2e_core/full/real_toolchain/benchmark end-to-end harnesses
 docs/               Local design documents (ignored by git in this repo state)
 ```
 
@@ -237,9 +247,12 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   coordinator restart returns to CLI flags/defaults.
 - **Planner/scheduler constants** (demand margins, priority weights, aging) are
   provisional heuristics, not benchmarked measurements.
-- **Not implemented yet:** `hope top` (TUI), `hope benchmark`, Linux/procfs
-  telemetry, Windows support, H16 cache wiring into builds, and the P0
-  benchmark/private-alpha gates (H02/H13/H14).
+- **Benchmark status:** `benchmarks/harness.py` and `hope benchmark` implement
+  H02 (B0-B4, two-warm-rn/single-warm-rn, raw JSONL + summary); measured H13
+  results and the H14 private alpha are not published yet. Disk I/O and energy
+  are reported as null until a probe supplies them.
+- **Not implemented yet:** `hope top` (TUI), Linux/procfs telemetry, Windows
+  support, H16 cache wiring into builds, and the H13/H14 release gates.
 
 ## Contributing workflow
 

@@ -199,12 +199,44 @@ test "sessions report and governor commands parse" {
         _ => assert false,
     }
     match parse_args(args(["benchmark"]))?.command {
-        .Unsupported { name, reason } => {
-            assert name == "benchmark"
-            assert reason.contains("not implemented")
+        .Benchmark { args } => {
+            assert args.baseline == "optimized-gradle"
+            assert args.workload == "two-warm-rn"
+            assert args.repetitions == 5
+            assert args.seed == 20_261_227
+            assert args.cache_mode == "warm"
+            assert args.artifact == "apk"
+            assert args.out is .None
+            assert !args.dry_run
         },
         _ => assert false,
     }
+    match parse_args(args(["benchmark", "--baseline", "rust-only", "--workload=single-warm-rn", "--repetitions", "2", "--seed=7", "--cache-mode", "cold", "--artifact", "aab", "--out", "/tmp/bench", "--dry-run"]))?.command {
+        .Benchmark { args } => {
+            assert args.baseline == "rust-only"
+            assert args.workload == "single-warm-rn"
+            assert args.repetitions == 2
+            assert args.seed == 7
+            assert args.cache_mode == "cold"
+            assert args.artifact == "aab"
+            match args.out {
+                .Some(v) => assert v == "/tmp/bench",
+                .None => assert false,
+            }
+            assert args.dry_run
+        },
+        _ => assert false,
+    }
+    assert parse_err(args(["benchmark", "--baseline", "bogus"])).contains("--baseline")
+    assert parse_err(args(["benchmark", "--workload", "bogus"])).contains("--workload")
+    assert parse_err(args(["benchmark", "--repetitions", "0"])).contains("greater than zero")
+    assert parse_err(args(["benchmark", "--repetitions", "101"])).contains("<= 100")
+    assert parse_err(args(["benchmark", "--seed", "-1"])).contains("--seed")
+    assert parse_err(args(["benchmark", "--cache-mode", "bogus"])).contains("--cache-mode")
+    assert parse_err(args(["benchmark", "--artifact", "zip"])).contains("--artifact")
+    assert parse_err(args(["benchmark", "--bogus"])).contains("unknown benchmark option")
+    assert parse_err(args(["benchmark", "extra"])).contains("unexpected argument")
+    assert parse_err(args(["benchmark", "--out", "bad\npath"])).contains("invalid --out")
     assert parse_err(args(["bogus"])).contains("unknown command")
     assert parse_err(args([])).contains("missing command")
 }

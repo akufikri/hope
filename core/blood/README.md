@@ -220,8 +220,13 @@ hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
   coordinator rejection (e.g. capacity below active reservations) returns
   `HOPE_REQUEST_INVALID`, which maps to CLI exit 2. Updates are runtime-only,
   preserve active reservations, and are not persisted across coordinator restarts.
-- `top` (P1) and `benchmark` (H02/H13) return clear unsupported diagnostics and
-  exit 2; no results are fabricated.
+- `benchmark [flags]` invokes `benchmarks/harness.py` with Python 3, prints the
+  harness JSON to stdout and diagnostics to stderr, and passes harness exit
+  codes through (2 usage, 3 environment, 4 build/artifact failure). `--dry-run`
+  prints the benchmark plan without SDK/Gradle access. See
+  `benchmarks/README.md`.
+- `top` (P1) returns a clear unsupported diagnostic and exits 2; no results are
+  fabricated.
 - Secret-looking flags (containing password/passwd/secret/token/keystore/
   storepass/keypass/signing-key/api-key/private-key) are rejected before
   dispatch with exit 2. Signing secrets are never accepted as CLI arguments.
@@ -297,6 +302,8 @@ Output/exit contract:
 - Blood 0.0.23 has no `read_exact`; exact reads are bounded loops. Persistent
   framed loops were verified for sequential requests; concurrent clients are the
   coordinator's responsibility.
-- `hope top`/`benchmark` are intentionally unsupported rather than simulated.
+- `hope top` is intentionally unsupported rather than simulated; `hope benchmark`
+  delegates to the repository harness (requires Python 3 and the harness path
+  from the repository root or `HOPE_BENCHMARK_HARNESS`).
 - `governor set` changes in-memory caps only; it does not persist across
   coordinator restarts (CLI flags/defaults apply again).

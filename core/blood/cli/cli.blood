@@ -51,6 +51,17 @@ pub struct BuildArgs {
     pub workspace: Option<str>
 }
 
+pub struct BenchmarkArgs {
+    pub baseline: str
+    pub workload: str
+    pub repetitions: u64
+    pub seed: u64
+    pub cache_mode: str
+    pub artifact: str
+    pub out: Option<str>
+    pub dry_run: bool
+}
+
 pub enum Command {
     Help
     Version
@@ -68,6 +79,7 @@ pub enum Command {
         safety_reserve_bytes: Option<u64>
         disk_reserve_bytes: Option<u64>
     }
+    Benchmark { args: BenchmarkArgs }
     Unsupported { name: str, reason: str }
 }
 
@@ -77,7 +89,7 @@ pub struct Parsed {
 }
 
 pub fn usage_text() -> str {
-    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n"
+    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH]\n  sessions list|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n"
 }
 
 priv fn usage(message: str) -> CliError {
@@ -329,6 +341,118 @@ priv fn parse_governor_set(args: Vec<str>, start: u64) -> Command fails { CliErr
     Command.GovernorSet { max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes }
 }
 
+fn parse_benchmark(args: Vec<str>, start: u64) -> BenchmarkArgs fails { CliError } {
+    let baseline: str = "optimized-gradle".clone()
+    let workload: str = "two-warm-rn".clone()
+    let repetitions: u64 = 5
+    let seed: u64 = 20_261_227
+    let cache_mode: str = "warm".clone()
+    let artifact: str = "apk".clone()
+    let out: Option<str> = .None
+    let dry_run: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--dry-run" {
+            dry_run = true
+        } else if arg == "--baseline" || arg.starts_with("--baseline=") {
+            let raw: str = if arg.starts_with("--baseline=") {
+                arg["--baseline=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--baseline")?
+                i = next
+                v
+            }
+            let v: str = std.text.lower(raw)
+            if v != "optimized-gradle" && v != "all" && v != "default-gradle" && v != "tuned-concurrent" && v != "tuned-sequential" && v != "rust-only" && v != "blood-rust" {
+                fail usage("--baseline must be optimized-gradle, all, default-gradle, tuned-concurrent, tuned-sequential, rust-only or blood-rust")
+            }
+            baseline = v
+            if arg == "--baseline" { continue }
+        } else if arg == "--workload" || arg.starts_with("--workload=") {
+            let raw: str = if arg.starts_with("--workload=") {
+                arg["--workload=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--workload")?
+                i = next
+                v
+            }
+            let v: str = std.text.lower(raw)
+            if v != "single-warm-rn" && v != "two-warm-rn" {
+                fail usage("--workload must be single-warm-rn or two-warm-rn")
+            }
+            workload = v
+            if arg == "--workload" { continue }
+        } else if arg == "--repetitions" || arg.starts_with("--repetitions=") {
+            let raw: str = if arg.starts_with("--repetitions=") {
+                arg["--repetitions=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--repetitions")?
+                i = next
+                v
+            }
+            let n: u64 = parse_positive_int(raw, "--repetitions")?
+            if n > 100 { fail usage("--repetitions must be <= 100") }
+            repetitions = n
+            if arg == "--repetitions" { continue }
+        } else if arg == "--seed" || arg.starts_with("--seed=") {
+            let raw: str = if arg.starts_with("--seed=") {
+                arg["--seed=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--seed")?
+                i = next
+                v
+            }
+            seed = try { std.text.parse_u64(raw.clone())? } catch {
+                std.Malformed { .. } => fail usage("--seed must be a non-negative integer"),
+                std.Overflow { .. } => fail usage("--seed is too large"),
+            }
+            if arg == "--seed" { continue }
+        } else if arg == "--cache-mode" || arg.starts_with("--cache-mode=") {
+            let raw: str = if arg.starts_with("--cache-mode=") {
+                arg["--cache-mode=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--cache-mode")?
+                i = next
+                v
+            }
+            let v: str = std.text.lower(raw)
+            if v != "warm" && v != "cold" { fail usage("--cache-mode must be warm or cold") }
+            cache_mode = v
+            if arg == "--cache-mode" { continue }
+        } else if arg == "--artifact" || arg.starts_with("--artifact=") {
+            let raw: str = if arg.starts_with("--artifact=") {
+                arg["--artifact=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--artifact")?
+                i = next
+                v
+            }
+            let v: str = std.text.lower(raw)
+            if v != "apk" && v != "aab" { fail usage("--artifact must be apk or aab") }
+            artifact = v
+            if arg == "--artifact" { continue }
+        } else if arg == "--out" || arg.starts_with("--out=") {
+            let raw: str = if arg.starts_with("--out=") {
+                arg["--out=".len()..].clone()
+            } else {
+                let (v, next) = next_value(args, i, "--out")?
+                i = next
+                v
+            }
+            if raw.len() > 1024 || has_control(raw) { fail usage("invalid --out value") }
+            out = .Some(raw)
+            if arg == "--out" { continue }
+        } else if arg.starts_with("-") {
+            fail usage("unknown benchmark option ${arg}")
+        } else {
+            fail usage("unexpected argument ${arg}")
+        }
+        i += 1
+    }
+    BenchmarkArgs { baseline, workload, repetitions, seed, cache_mode, artifact, out, dry_run }
+}
+
 /// Parses CLI arguments (excluding argv[0]). Pure: no filesystem or env access.
 pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
     let home: Option<str> = .None
@@ -410,10 +534,7 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
             reason: "hope top (P1 interactive TUI) is not implemented",
         }
     } else if cmd == "benchmark" {
-        Command.Unsupported {
-            name: "benchmark".clone(),
-            reason: "benchmark harness (H02/H13) is not implemented; refusing to fabricate results",
-        }
+        Command.Benchmark { args: parse_benchmark(parts, 1)? }
     } else {
         fail usage("unknown command ${cmd}\n${usage_text()}")
     }
