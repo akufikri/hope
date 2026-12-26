@@ -1,0 +1,100 @@
+#!/bin/sh
+# Fake Gradle wrapper for Hope's local fixtures. It never touches a real
+# Android SDK: it prints Gradle-like log lines and writes a marker artifact
+# that the fake apksigner/jarsigner scripts accept or reject.
+#
+# Optional marker files in the project root drive failure paths:
+#   .fixture-fail         exit 1 with a build failure on stderr
+#   .fixture-no-artifact  exit 0 without producing an artifact
+#   .fixture-unsigned     artifact content rejected by verifiers
+#   .fixture-corrupt      artifact content rejected by verifiers
+#   .fixture-slow         sleep 30 (cancellation tests)
+#   .fixture-spam         print 1000 log lines (bounded log buffer tests)
+#   .fixture-secret       print environment values (redaction tests)
+set -eu
+
+TASK="${1:-assembleRelease}"
+APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "$APP_DIR/.." && pwd)"
+
+echo "> Task :app:preBuild UP-TO-DATE"
+echo "> Task :app:preDebugBuild"
+echo "fixture gradlew task=$TASK cwd=$(pwd)"
+
+if [ -f "$PROJECT_DIR/.fixture-spam" ]; then
+  i=0
+  while [ "$i" -lt 1000 ]; do
+    echo "spam line $i"
+    i=$((i + 1))
+  done
+fi
+
+if [ -f "$PROJECT_DIR/.fixture-secret" ]; then
+  echo "leak-check HOPE_TEST_API_TOKEN=${HOPE_TEST_API_TOKEN:-unset}"
+fi
+
+if [ -f "$PROJECT_DIR/.fixture-fail" ]; then
+  echo "FAILURE: Build failed with an exception." >&2
+  echo "> Task :app:$TASK FAILED" >&2
+  exit 1
+fi
+
+if [ -f "$PROJECT_DIR/.fixture-slow" ]; then
+  echo "sleeping fixture build"
+  sleep 30
+fi
+
+case "$TASK" in
+  assemble*) PREFIX="assemble" ;;
+  bundle*) PREFIX="bundle" ;;
+  *) echo "Unknown task $TASK" >&2; exit 2 ;;
+esac
+REST="${TASK#"$PREFIX"}"
+FLAVOR=""
+TYPE="$REST"
+case "$REST" in
+  *Release) FLAVOR="${REST%Release}"; TYPE="Release" ;;
+  *Debug) FLAVOR="${REST%Debug}"; TYPE="Debug" ;;
+  *) echo "Unsupported task suffix: $TASK" >&2; exit 2 ;;
+esac
+LOWER_TYPE="$(printf '%s' "$TYPE" | tr 'A-Z' 'a-z')"
+LOWER_FLAVOR="$(printf '%s' "$FLAVOR" | tr 'A-Z' 'a-z')"
+
+if [ -f "$PROJECT_DIR/.fixture-no-artifact" ]; then
+  echo "fixture: completing without producing an artifact"
+  exit 0
+fi
+
+MARKER="PK-VALID-APK"
+if [ "$PREFIX" = "bundle" ]; then
+  MARKER="AAB-VERIFIED"
+fi
+if [ -f "$PROJECT_DIR/.fixture-unsigned" ]; then
+  MARKER="UNSIGNED"
+fi
+if [ -f "$PROJECT_DIR/.fixture-corrupt" ]; then
+  MARKER="INVALID-CORRUPT"
+fi
+
+if [ "$PREFIX" = "assemble" ]; then
+  if [ -n "$FLAVOR" ]; then
+    OUT="$APP_DIR/app/build/outputs/apk/$LOWER_FLAVOR/$LOWER_TYPE"
+    NAME="app-$LOWER_FLAVOR-$LOWER_TYPE.apk"
+  else
+    OUT="$APP_DIR/app/build/outputs/apk/$LOWER_TYPE"
+    NAME="app-$LOWER_TYPE.apk"
+  fi
+else
+  if [ -n "$FLAVOR" ]; then
+    OUT="$APP_DIR/app/build/outputs/bundle/$LOWER_FLAVOR/$LOWER_TYPE"
+    NAME="app-$LOWER_FLAVOR-$LOWER_TYPE.aab"
+  else
+    OUT="$APP_DIR/app/build/outputs/bundle/$LOWER_TYPE"
+    NAME="app-$LOWER_TYPE.aab"
+  fi
+fi
+
+mkdir -p "$OUT"
+printf '%s fixture artifact task=%s\n' "$MARKER" "$TASK" > "$OUT/$NAME"
+echo "fixture artifact: $OUT/$NAME"
+echo "BUILD SUCCESSFUL"

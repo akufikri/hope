@@ -1,0 +1,6 @@
+Package {
+    name: "hope_policy"
+    version: "0.1.0"
+    entry: "hope_policy.main"
+    deps: [Dep { name: "hope_scheduler" }]
+}

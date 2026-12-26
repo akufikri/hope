@@ -1,0 +1,74 @@
+/// Pure unit tests for `hope_planner`.
+namespace hope_planner
+
+test "expo release baseline applies documented margins" {
+    let e = estimate(Demand.new("expo", "release"))
+    match e {
+        .Known { memory_bytes, cpu_units, disk_bytes } => {
+            assert memory_bytes == 3 * GIB
+            assert cpu_units == 3
+            assert disk_bytes == 4 * GIB
+        },
+        .Unknown => assert false,
+    }
+}
+
+test "declared demand is scaled and rounded conservatively" {
+    let d = Demand {
+        framework: "React-Native",
+        variant: "debug",
+        declared_memory_bytes: .Some(GIB),
+        declared_cpu_units: .Some(1),
+        declared_disk_bytes: .Some(100 * MIB),
+    }
+    match estimate(d) {
+        .Known { memory_bytes, cpu_units, disk_bytes } => {
+            assert memory_bytes == 1280 * MIB
+            assert cpu_units == 1
+            assert disk_bytes == 192 * MIB
+        },
+        .Unknown => assert false,
+    }
+}
+
+test "unknown framework or variant is conservative" {
+    match estimate(Demand.new("unknown-framework", "release")) {
+        .Unknown => assert true,
+        .Known { .. } => assert false,
+    }
+    match estimate(Demand.new("expo", "weird-variant")) {
+        .Known { memory_bytes, cpu_units, disk_bytes } => {
+            assert memory_bytes == 3 * GIB
+            assert cpu_units == 3
+            assert disk_bytes == 4 * GIB
+        },
+        .Unknown => assert false,
+    }
+}
+
+test "zero declared values fall back to documented baseline" {
+    let d = Demand {
+        framework: "android-gradle",
+        variant: "debug",
+        declared_memory_bytes: .Some(0),
+        declared_cpu_units: .Some(0),
+        declared_disk_bytes: .Some(0),
+    }
+    match estimate(d) {
+        .Known { memory_bytes, cpu_units, disk_bytes } => {
+            assert memory_bytes == 2560 * MIB
+            assert cpu_units == 2
+            assert disk_bytes == 3 * GIB
+        },
+        .Unknown => assert false,
+    }
+}
+
+test "rounding helpers round up and saturate" {
+    assert round_up(1, 16) == 16
+    assert round_up(16, 16) == 16
+    assert round_up(17, 16) == 32
+    assert scale_ceil(10, 3, 2) == 15
+    assert scale_ceil(11, 3, 2) == 17
+    assert round_up(0, 64) == 0
+}

@@ -1,0 +1,162 @@
+/// Unit tests for the pure request dispatcher (`dispatch_payload`).
+namespace hope_policy
+
+@derive(std.Json)
+priv struct HelloResult { worker: str, protocol: u64 }
+
+@derive(std.Json)
+priv struct HelloResponse { version: u16, request_id: str, result: HelloResult }
+
+@derive(std.Json)
+priv struct ProposalJson {
+    snapshot_generation: u64,
+    candidate_id: str,
+    session_id: str,
+    memory_bytes: u64,
+    cpu_units: u32,
+    disk_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct ProposalsResult { proposals: Vec<ProposalJson> }
+
+@derive(std.Json)
+priv struct ProposeResponse { version: u16, request_id: str, result: ProposalsResult }
+
+@derive(std.Json)
+priv struct ErrorBody { code: str, message: str }
+
+@derive(std.Json)
+priv struct ErrorResponse { version: u16, request_id: str, error: ErrorBody }
+
+priv const SNAPSHOT: str = "{\"generation\":9,\"pressure\":\"normal\",\"admission\":{\"light\":\"allowed\",\"heavy\":\"allowed\",\"maintenance_deferred\":false},\"heavy_memory_percent\":25,\"capacity\":{\"memory_bytes\":1000,\"cpu_units\":10,\"memory_cap_bytes\":null,\"physical_memory_bytes\":null,\"non_build_demand_bytes\":0,\"safety_reserve_bytes\":0,\"cpu_cap_units\":null,\"disk_reserve_bytes\":0},\"reserved_memory_bytes\":0,\"reserved_cpu_units\":0,\"available_memory_bytes\":1000,\"available_cpu_units\":10,\"disk_available_bytes\":1000,\"disk_capacity_bytes\":1000,\"active_reservations\":0,\"heavy_reservations\":0}"
+
+test "hello returns worker identity and protocol" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":1,\"request_id\":\"h1\",\"method\":\"hello\",\"params\":{}}").view_of())
+    assert !out.stop && out.exit_code == 0
+    match out.response {
+        .Some(text) => {
+            let r: HelloResponse = std.json.decode<HelloResponse>(text)?
+            assert r.version == 1
+            assert r.request_id == "h1"
+            assert r.result.worker == "blood-policy"
+            assert r.result.protocol == 1
+        },
+        .None => assert false,
+    }
+}
+
+test "policy.propose returns ranked generation-tagged proposals" {
+    let msg: str = "{\"version\":1,\"request_id\":\"p1\",\"method\":\"policy.propose\",\"params\":{\"snapshot\":${SNAPSHOT},\"candidates\":[{\"session_id\":\"s1\",\"priority\":\"high\",\"age_ms\":0,\"memory_bytes\":100,\"cpu_units\":1,\"disk_bytes\":10},{\"session_id\":\"s2\",\"priority\":\"low\",\"age_ms\":0,\"memory_bytes\":100,\"cpu_units\":1,\"disk_bytes\":10}]}}"
+    let out = dispatch_payload(std.bytes.of_str(msg).view_of())
+    assert !out.stop && out.exit_code == 0
+    match out.response {
+        .Some(text) => {
+            let r: ProposeResponse = std.json.decode<ProposeResponse>(text)?
+            assert r.result.proposals.len() == 2
+            assert r.result.proposals[0].session_id == "s1"
+            assert r.result.proposals[0].snapshot_generation == 9
+            assert r.result.proposals[0].candidate_id == "blood-policy-s1-9"
+            assert r.result.proposals[0].memory_bytes == 100
+            assert r.result.proposals[0].cpu_units == 1
+            assert r.result.proposals[0].disk_bytes == 10
+            assert r.result.proposals[1].session_id == "s2"
+        },
+        .None => assert false,
+    }
+}
+
+test "shutdown replies then stops cleanly" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":1,\"request_id\":\"x\",\"method\":\"shutdown\",\"params\":{}}").view_of())
+    assert out.stop && out.exit_code == 0
+    match out.response {
+        .Some(text) => assert text.contains("\"result\":{\"shutdown\":true}"),
+        .None => assert false,
+    }
+}
+
+test "bad version returns protocol mismatch and stops fail-closed" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":2,\"request_id\":\"v\",\"method\":\"hello\",\"params\":{}}").view_of())
+    assert out.stop && out.exit_code == 1
+    match out.response {
+        .Some(text) => {
+            let r: ErrorResponse = std.json.decode<ErrorResponse>(text)?
+            assert r.request_id == "v"
+            assert r.error.code == "HOPE_PROTOCOL_MISMATCH"
+        },
+        .None => assert false,
+    }
+}
+
+test "malformed JSON is fatal without a response" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":1,").view_of())
+    assert out.stop && out.exit_code == 1
+    assert out.response is .None
+    assert out.diagnostic.len() > 0
+}
+
+test "invalid propose params answer request invalid and keep serving" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":1,\"request_id\":\"bad\",\"method\":\"policy.propose\",\"params\":{}}").view_of())
+    assert !out.stop && out.exit_code == 0
+    match out.response {
+        .Some(text) => {
+            let r: ErrorResponse = std.json.decode<ErrorResponse>(text)?
+            assert r.request_id == "bad"
+            assert r.error.code == "HOPE_REQUEST_INVALID"
+        },
+        .None => assert false,
+    }
+}
+
+test "unknown method answers HOPE_UNKNOWN_METHOD" {
+    let out = dispatch_payload(std.bytes.of_str("{\"version\":1,\"request_id\":\"u\",\"method\":\"nope\",\"params\":{}}").view_of())
+    assert !out.stop && out.exit_code == 0
+    match out.response {
+        .Some(text) => {
+            let r: ErrorResponse = std.json.decode<ErrorResponse>(text)?
+            assert r.error.code == "HOPE_UNKNOWN_METHOD"
+        },
+        .None => assert false,
+    }
+}
+
+test "invalid candidate priority is rejected" {
+    let msg: str = "{\"version\":1,\"request_id\":\"q\",\"method\":\"policy.propose\",\"params\":{\"snapshot\":${SNAPSHOT},\"candidates\":[{\"session_id\":\"s1\",\"priority\":\"urgent\",\"age_ms\":0,\"memory_bytes\":100,\"cpu_units\":1,\"disk_bytes\":10}]}}"
+    let out = dispatch_payload(std.bytes.of_str(msg).view_of())
+    match out.response {
+        .Some(text) => {
+            let r: ErrorResponse = std.json.decode<ErrorResponse>(text)?
+            assert r.error.code == "HOPE_REQUEST_INVALID"
+        },
+        .None => assert false,
+    }
+}
+
+test "unknown runnable accumulates nothing when no reservations" {
+    let msg: str = "{\"version\":1,\"request_id\":\"k\",\"method\":\"policy.propose\",\"params\":{\"snapshot\":${SNAPSHOT},\"candidates\":[{\"session_id\":\"u\",\"priority\":\"normal\",\"age_ms\":100,\"memory_bytes\":0,\"cpu_units\":0,\"disk_bytes\":0}]}}"
+    let out = dispatch_payload(std.bytes.of_str(msg).view_of())
+    match out.response {
+        .Some(text) => {
+            let r: ProposeResponse = std.json.decode<ProposeResponse>(text)?
+            assert r.result.proposals.len() == 1
+            assert r.result.proposals[0].session_id == "u"
+            assert r.result.proposals[0].memory_bytes == 1000
+            assert r.result.proposals[0].cpu_units == 10
+        },
+        .None => assert false,
+    }
+}
+
+test "snapshot heavy_memory_percent controls heavy admission" {
+    let snap50: str = SNAPSHOT.replace("\"heavy\":\"allowed\"", "\"heavy\":\"closed\"").replace("\"heavy_memory_percent\":25", "\"heavy_memory_percent\":50")
+    let msg: str = "{\"version\":1,\"request_id\":\"t\",\"method\":\"policy.propose\",\"params\":{\"snapshot\":${snap50},\"candidates\":[{\"session_id\":\"light\",\"priority\":\"normal\",\"age_ms\":0,\"memory_bytes\":400,\"cpu_units\":0,\"disk_bytes\":0},{\"session_id\":\"heavy\",\"priority\":\"normal\",\"age_ms\":0,\"memory_bytes\":501,\"cpu_units\":0,\"disk_bytes\":0}]}}"
+    let out = dispatch_payload(std.bytes.of_str(msg).view_of())
+    match out.response {
+        .Some(text) => {
+            let r: ProposeResponse = std.json.decode<ProposeResponse>(text)?
+            assert r.result.proposals.len() == 1
+            assert r.result.proposals[0].session_id == "light"
+        },
+        .None => assert false,
+    }
+}

@@ -1,1 +1,10 @@
 docs/*
+core/rust/target/
+core/blood/**/target/
+core/blood/spike/target/
+**/__pycache__/
+*.pyc
+*.profraw
+fixtures/**/android/app/build/
+fixtures/**/.gradle/
+fixtures/**/build/

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Fake jarsigner for Hope fixtures. Usage: jarsigner -verify -strict <file>
+# Accepts archives whose first line starts with AAB-VERIFIED.
+FILE=""
+for arg in "$@"; do
+  case "$arg" in
+    -verify|-strict|-verbose|-certs) ;;
+    *) FILE="$arg" ;;
+  esac
+done
+if [ -z "$FILE" ] || [ ! -f "$FILE" ]; then
+  echo "fake jarsigner: file not found: $FILE" >&2
+  exit 2
+fi
+FIRST_LINE="$(head -n 1 "$FILE")"
+case "$FIRST_LINE" in
+  AAB-VERIFIED*)
+    echo "jar verified."
+    exit 0
+    ;;
+  UNSIGNED*)
+    echo "jar is unsigned." >&2
+    exit 1
+    ;;
+  *)
+    echo "jarsigner: verification failed: invalid signature" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,226 @@
+/// Pure unit tests for `hope_scheduler`.
+namespace hope_scheduler
+
+priv fn base() -> Snapshot {
+    Snapshot {
+        generation: 3,
+        pressure: .Normal,
+        admission_light: .Allowed,
+        admission_heavy: .Allowed,
+        maintenance_deferred: false,
+        heavy_memory_percent: 25,
+        memory_capacity_bytes: .Some(1000),
+        cpu_capacity_units: .Some(10),
+        reserved_memory_bytes: 0,
+        reserved_cpu_units: 0,
+        available_memory_bytes: .Some(1000),
+        available_cpu_units: .Some(10),
+        disk_capacity_bytes: .Some(1000),
+        active_reservations: 0,
+        heavy_reservations: 0,
+    }
+}
+
+priv fn small() -> Snapshot {
+    Snapshot {
+        generation: 3,
+        pressure: .Normal,
+        admission_light: .Allowed,
+        admission_heavy: .Allowed,
+        maintenance_deferred: false,
+        heavy_memory_percent: 25,
+        memory_capacity_bytes: .Some(10),
+        cpu_capacity_units: .Some(10),
+        reserved_memory_bytes: 0,
+        reserved_cpu_units: 0,
+        available_memory_bytes: .Some(10),
+        available_cpu_units: .Some(10),
+        disk_capacity_bytes: .Some(10),
+        active_reservations: 0,
+        heavy_reservations: 0,
+    }
+}
+
+priv fn cand(id: str, prio: Priority, age: u64, mem: u64, cpu: u32, disk: u64) -> Candidate {
+    Candidate.new(id, prio, age, mem, cpu, disk)
+}
+
+test "priority weights rank high above low for equal demand" {
+    let s = base()
+    let low = cand("lo", .Low, 0, 100, 1, 0)
+    let hi = cand("hi", .High, 0, 100, 1, 0)
+    assert priority_weight(.Low) == 1
+    assert priority_weight(.Normal) == 2
+    assert priority_weight(.High) == 4
+    assert priority_weight(.Critical) == 8
+    assert rank_score_micro(hi, s) < rank_score_micro(low, s)
+    let cs: Vec<Candidate> = [low, hi]
+    let props = schedule(s, move cs)
+    assert props.len() == 2
+    assert props[0].session_id == "hi"
+    assert props[1].session_id == "lo"
+}
+
+test "aging boosts an older low-priority job to tie and win on age" {
+    let s = base()
+    let old_low = cand("old-low", .Low, AGE_FULL_BOOST_MS, 100, 1, 0)
+    let young_normal = cand("young", .Normal, 0, 100, 1, 0)
+    assert rank_score_micro(old_low, s) == rank_score_micro(young_normal, s)
+    let cs: Vec<Candidate> = [young_normal, old_low]
+    let props = schedule(s, move cs)
+    assert props.len() == 2
+    assert props[0].session_id == "old-low"
+    assert props[1].session_id == "young"
+}
+
+test "bounded backfill reserves room for oldest feasible job" {
+    let s = small()
+    let oldest = cand("oldest", .Low, 1000, 8, 0, 0)
+    let short = cand("short", .High, 0, 3, 0, 0)
+    let cs: Vec<Candidate> = [oldest, short]
+    let props = schedule(s, move cs)
+    assert props.len() == 1
+    assert props[0].session_id == "oldest"
+}
+
+test "backfill admits and fits smaller job when oldest still fits" {
+    let s = small()
+    let oldest = cand("oldest", .Low, 1000, 8, 0, 0)
+    let short = cand("short", .High, 0, 2, 0, 0)
+    let cs: Vec<Candidate> = [oldest, short]
+    let props = schedule(s, move cs)
+    assert props.len() == 2
+    assert props[0].session_id == "short"
+    assert props[1].session_id == "oldest"
+}
+
+test "capacity is never exceeded and unfit jobs are skipped" {
+    let s = small()
+    let a = cand("a", .Normal, 10, 4, 1, 1)
+    let b = cand("b", .Normal, 0, 4, 1, 1)
+    let c = cand("c", .Normal, 0, 4, 1, 1)
+    let too_big = cand("too-big", .Critical, 0, 20, 1, 1)
+    let too_much_cpu = cand("cpu", .Critical, 0, 1, 99, 0)
+    let too_much_disk = cand("disk", .Critical, 0, 1, 0, 99)
+    let cs: Vec<Candidate> = [too_big, too_much_cpu, too_much_disk, a, b, c]
+    let props = schedule(s, move cs)
+    assert props.len() == 2
+    let total_mem: u64 = props[0].memory_bytes + props[1].memory_bytes
+    assert total_mem <= 1000
+    assert props[0].session_id == "a"
+}
+
+test "stale snapshot generation is carried and detectable" {
+    let s0 = base()
+    let snap = Snapshot { generation: 7, ..s0 }
+    let cs: Vec<Candidate> = [cand("s1", .Normal, 0, 100, 1, 0)]
+    let props = schedule(snap, move cs)
+    assert props.len() == 1
+    assert props[0].snapshot_generation == 7
+    assert props[0].candidate_id == "blood-policy-s1-7"
+    assert proposal_is_fresh(props[0], 7)
+    assert !proposal_is_fresh(props[0], 8)
+}
+
+test "unknown demand runs alone with exclusive reservation" {
+    let s = base()
+    let unknown = cand("u", .Normal, 100, 0, 0, 0)
+    let known = cand("k", .Critical, 10, 100, 1, 0)
+    let cs: Vec<Candidate> = [known.clone(), unknown]
+    let props = schedule(s, move cs)
+    assert props.len() == 1
+    assert props[0].session_id == "u"
+    assert props[0].memory_bytes == 1000
+    assert props[0].cpu_units == 10
+}
+
+test "unknown demand is skipped while reservations are active" {
+    let busy = Snapshot { active_reservations: 1, reserved_memory_bytes: 100, available_memory_bytes: .Some(900), ..base() }
+    let unknown = cand("u", .Critical, 1000, 0, 0, 0)
+    let known = cand("k", .Normal, 0, 100, 1, 0)
+    let cs: Vec<Candidate> = [unknown, known]
+    let props = schedule(busy, move cs)
+    assert props.len() == 1
+    assert props[0].session_id == "k"
+}
+
+test "pressure admission matrix gates light and heavy work" {
+    let heavy = cand("heavy", .Normal, 0, 300, 0, 0)
+    let light = cand("light", .Normal, 0, 100, 0, 0)
+
+    let normal = base()
+    assert schedule(normal, move [heavy.clone(), light.clone()]).len() == 2
+
+    let elevated = Snapshot { pressure: .Elevated, admission_heavy: .Reduced, ..base() }
+    assert schedule(elevated, move [heavy.clone(), light.clone()]).len() == 2
+    let elevated_heavy_active = Snapshot { heavy_reservations: 1, ..elevated }
+    let ep = schedule(elevated_heavy_active, move [heavy.clone(), light.clone()])
+    assert ep.len() == 1
+    assert ep[0].session_id == "light"
+
+    let high = Snapshot { pressure: .High, admission_heavy: .Closed, maintenance_deferred: true, ..base() }
+    let hp = schedule(high, move [heavy.clone(), light.clone()])
+    assert hp.len() == 1
+    assert hp[0].session_id == "light"
+
+    let critical = Snapshot { pressure: .Critical, admission_light: .Closed, admission_heavy: .Closed, maintenance_deferred: true, ..base() }
+    assert schedule(critical, move [heavy, light]).len() == 0
+}
+
+test "pressure oscillation is pure and does not retain state" {
+    let normal = base()
+    let critical = Snapshot { pressure: .Critical, admission_light: .Closed, admission_heavy: .Closed, ..base() }
+    let c1 = cand("j", .Normal, 0, 100, 1, 0)
+    assert schedule(normal, move [c1.clone()]).len() == 1
+    assert schedule(critical, move [c1.clone()]).len() == 0
+    assert schedule(normal, move [c1]).len() == 1
+}
+
+test "missing capacity fails closed for each resource" {
+    let no_mem = Snapshot { memory_capacity_bytes: .None, available_memory_bytes: .None, ..base() }
+    let no_cpu = Snapshot { cpu_capacity_units: .None, available_cpu_units: .None, ..base() }
+    let no_disk = Snapshot { disk_capacity_bytes: .None, ..base() }
+    assert schedule(no_mem, move [cand("a", .Normal, 0, 10, 0, 0)]).len() == 0
+    assert schedule(no_cpu, move [cand("b", .Normal, 0, 10, 1, 0)]).len() == 0
+    assert schedule(no_cpu, move [cand("b0", .Normal, 0, 10, 0, 0)]).len() == 1
+    assert schedule(no_disk, move [cand("c", .Normal, 0, 10, 0, 1)]).len() == 0
+    assert schedule(no_disk, move [cand("c0", .Normal, 0, 10, 0, 0)]).len() == 1
+}
+
+test "dominant share includes optional io share" {
+    let s = base()
+    let io_heavy = Candidate {
+        session_id: "io",
+        candidate_id: .None,
+        priority: .Normal,
+        age_ms: 0,
+        memory_bytes: 100,
+        cpu_units: 0,
+        disk_bytes: 0,
+        io_share_permille: .Some(900),
+    }
+    let mem_heavy = cand("mem", .Normal, 0, 500, 0, 0)
+    assert dominant_share_permille(io_heavy, s) == 900
+    assert dominant_share_permille(mem_heavy, s) == 500
+    let props = schedule(s, move [io_heavy, mem_heavy])
+    assert props.len() == 2
+    assert props[0].session_id == "mem"
+    assert props[1].session_id == "io"
+}
+
+test "heavy classification matches governor thresholds" {
+    let s = base()
+    assert !is_heavy(s, 250, 0)
+    assert is_heavy(s, 251, 0)
+    assert !is_heavy(s, 100, 5)
+    assert is_heavy(s, 100, 6)
+    let unknown_mem = Snapshot { memory_capacity_bytes: .None, ..base() }
+    assert is_heavy(unknown_mem, 1, 0)
+    let half_threshold = Snapshot { heavy_memory_percent: 50, ..base() }
+    assert !is_heavy(half_threshold, 500, 0)
+    assert is_heavy(half_threshold, 501, 0)
+    let clamped_low = Snapshot { heavy_memory_percent: 0, ..base() }
+    assert is_heavy(clamped_low, 11, 0)
+    let clamped_high = Snapshot { heavy_memory_percent: 500, ..base() }
+    assert !is_heavy(clamped_high, 1000, 0)
+}

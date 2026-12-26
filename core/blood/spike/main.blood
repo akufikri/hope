@@ -1,0 +1,71 @@
+namespace hope_blood_spike
+
+@derive(std.Json)
+struct Request {
+    value: u64
+}
+
+@derive(std.Json)
+struct Response {
+    value: u64
+    worker: str
+}
+
+enum FrameError {
+    Invalid
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno, FrameError } {
+    let (left, right) = std.os.unix_pair()?
+    defer { let _ = try std.os.close(move left) }
+    defer { let _ = try std.os.close(move right) }
+    std.sys.Net.send(left, std.bytes.of_str("P"))?
+    let received = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv(right, mut received)?
+    if count != 1 || received.to_str()? != "P" { fail .Invalid }
+    let frame = std.sys.Stdio.read_all_bytes(1048580)?
+    let bytes = frame.view_of()
+    if bytes.len() < 4 { fail .Invalid }
+    let length = std.bytes.load_u32_be(bytes, 0).to_u64()
+    if length > 1048576 || bytes.len() != length + 4 { fail .Invalid }
+    let input = std.text.from_utf8_slice(bytes[4..bytes.len()])?
+    let request = std.json.decode<Request>(input)?
+    if request.value == 7 {
+        let _child = std.sys.Process.run(std.sys.command("/usr/bin/false"))?
+    } else if request.value == 8 {
+        let cmd = std.sys.command("/bin/sleep")
+        std.sys.arg(mut cmd, "2")
+        std.sys.timeout(mut cmd, 1000000)
+        let _child = std.sys.Process.run(cmd)?
+    } else {
+        let _child = std.sys.Process.run(std.sys.command("/usr/bin/true"))?
+    }
+    let response = Response { value: request.value + 1, worker: "blood" }
+    std.sys.Stdio.write_out(std.json.encode(response))?
+}
+
+test "json request increments value" {
+    let request = std.json.decode<Request>("{\"value\":41}")?
+    assert request.value == 41
+}
+
+test "cancel source can be cancelled" {
+    let source = std.tasks.CancelSource.new()
+    source.cancel()
+    assert source.is_cancelled()
+    std.tasks.CancelSource.close(move source)
+}
+
+test "process kill delivers a watched self signal" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live } {
+        let watcher: std.sys.SignalWatcher = std.sys.Signals.open([std.sys.Signal.Usr1])?
+        defer { std.sys.Signals.close(move watcher) ?? () }
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGUSR1)?
+        let got = std.sys.Signals.wait(watcher, Option.Some(1000000000u64))?
+        let matched: bool = match got {
+            Option.Some(value) => value == std.sys.Signal.Usr1,
+            Option.None => false,
+        }
+        assert matched
+    }
+}

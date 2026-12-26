@@ -1,0 +1,6 @@
+Package {
+    name: "hope_blood_spike"
+    version: "0.1.0"
+    entry: "hope_blood_spike.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+}

@@ -1,0 +1,133 @@
+/// Conservative build-demand planner (`hope_planner`).
+///
+/// Estimates are intentionally coarse and documented, not measured precision:
+/// - Frameworks recognised: react-native, expo, android-gradle, flutter, kotlin
+///   (case-insensitive). Any other framework is Unknown and yields `Estimate.Unknown`
+///   so the scheduler runs that workload alone.
+/// - Baseline when a declared value is absent or zero (provisional, unvalidated):
+///   memory 2 GiB, CPU 2 units, disk 2 GiB.
+/// - Variant margins (provisional, conservative, not benchmarked):
+///   debug: memory x5/4, disk x3/2, CPU +0
+///   release: memory x3/2, disk x2, CPU +1
+///   profile: memory x5/4, disk x3/2, CPU +1
+///   unknown variant: memory x3/2, disk x2, CPU +1
+/// - Memory is rounded up to 16 MiB and disk up to 64 MiB; CPU is at least 1.
+namespace hope_planner
+
+pub const MIB: u64 = 1_048_576
+pub const GIB: u64 = 1_073_741_824
+pub const ROUND_MEMORY_BYTES: u64 = 16 * MIB
+pub const ROUND_DISK_BYTES: u64 = 64 * MIB
+pub const BASELINE_MEMORY_BYTES: u64 = 2 * GIB
+pub const BASELINE_CPU_UNITS: u32 = 2
+pub const BASELINE_DISK_BYTES: u64 = 2 * GIB
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Framework { ReactNative, Expo, AndroidGradle, Flutter, Kotlin, Unknown }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Variant { Debug, Release, Profile, Unknown }
+
+@derive(std.Eq, std.Show)
+pub struct Demand {
+    pub framework: str,
+    pub variant: str
+    pub declared_memory_bytes: Option<u64>
+    pub declared_cpu_units: Option<u32>
+    pub declared_disk_bytes: Option<u64>
+}
+
+pub fn Demand.new(framework: str, variant: str) -> Demand {
+    Demand {
+        framework: framework.clone(),
+        variant: variant.clone(),
+        declared_memory_bytes: .None,
+        declared_cpu_units: .None,
+        declared_disk_bytes: .None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Estimate {
+    Known { memory_bytes: u64, cpu_units: u32, disk_bytes: u64 }
+    Unknown,
+}
+
+@derive(Copy)
+priv struct Margins { memory_num: u64, memory_den: u64, disk_num: u64, disk_den: u64, cpu_add: u32 }
+
+pub fn classify_framework(name: str) -> Framework {
+    let lowered: str = std.text.lower(name.trim())
+    if lowered == "react-native" || lowered == "reactnative" || lowered == "rn" { .ReactNative }
+    else if lowered == "expo" { .Expo }
+    else if lowered == "android-gradle" || lowered == "gradle" || lowered == "android" { .AndroidGradle }
+    else if lowered == "flutter" { .Flutter }
+    else if lowered == "kotlin" { .Kotlin }
+    else { .Unknown }
+}
+
+pub fn classify_variant(name: str) -> Variant {
+    let lowered: str = std.text.lower(name.trim())
+    if lowered == "debug" || lowered == "dev" { .Debug }
+    else if lowered == "release" || lowered == "prod" { .Release }
+    else if lowered == "profile" { .Profile }
+    else { .Unknown }
+}
+
+pub fn framework_known(f: Framework) -> bool {
+    match f {
+        .Unknown => false,
+        .ReactNative | .Expo | .AndroidGradle | .Flutter | .Kotlin => true,
+    }
+}
+
+priv fn margins(v: Variant) -> Margins {
+    match v {
+        .Debug => Margins { memory_num: 5, memory_den: 4, disk_num: 3, disk_den: 2, cpu_add: 0 },
+        .Release => Margins { memory_num: 3, memory_den: 2, disk_num: 2, disk_den: 1, cpu_add: 1 },
+        .Profile => Margins { memory_num: 5, memory_den: 4, disk_num: 3, disk_den: 2, cpu_add: 1 },
+        .Unknown => Margins { memory_num: 3, memory_den: 2, disk_num: 2, disk_den: 1, cpu_add: 1 },
+    }
+}
+
+/// `x * num / den` rounded up, saturating instead of trapping on extreme input.
+pub fn scale_ceil(x: u64, num: u64, den: u64) -> u64 requires den > 0 {
+    let q: u64 = x / den
+    let r: u64 = x % den
+    let whole: u64 = q.saturating_mul(num)
+    if r == 0 { whole } else { whole.saturating_add((r.saturating_mul(num).saturating_add(den - 1)) / den) }
+}
+
+pub fn round_up(x: u64, step: u64) -> u64 requires step > 0 {
+    if x == 0 { 0 } else { x.saturating_add(step - 1) / step * step }
+}
+
+priv fn resolved_declared_u64(v: Option<u64>, baseline: u64) -> u64 {
+    match v {
+        .Some(x) => if x > 0 { x } else { baseline },
+        .None => baseline,
+    }
+}
+
+priv fn resolved_declared_u32(v: Option<u32>, baseline: u32) -> u32 {
+    match v {
+        .Some(x) => if x > 0 { x } else { baseline },
+        .None => baseline,
+    }
+}
+
+/// Computes the conservative estimate described in the file header.
+pub fn estimate(d: Demand) -> Estimate {
+    let fw: Framework = classify_framework(d.framework)
+    if !framework_known(fw) { return .Unknown }
+    let var: Variant = classify_variant(d.variant)
+    let m: Margins = margins(var)
+    let base_mem: u64 = resolved_declared_u64(d.declared_memory_bytes, BASELINE_MEMORY_BYTES)
+    let base_cpu: u32 = resolved_declared_u32(d.declared_cpu_units, BASELINE_CPU_UNITS)
+    let base_disk: u64 = resolved_declared_u64(d.declared_disk_bytes, BASELINE_DISK_BYTES)
+    let memory_bytes: u64 = round_up(scale_ceil(base_mem, m.memory_num, m.memory_den), ROUND_MEMORY_BYTES)
+    let disk_bytes: u64 = round_up(scale_ceil(base_disk, m.disk_num, m.disk_den), ROUND_DISK_BYTES)
+    let cpu_raw: u32 = std.u32.saturating_add(base_cpu, m.cpu_add)
+    let cpu_units: u32 = if cpu_raw == 0 { 1 } else { cpu_raw }
+    Estimate.Known { memory_bytes, cpu_units, disk_bytes }
+}

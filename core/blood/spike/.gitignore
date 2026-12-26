@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hope_blood_spike
+/upstream/
+/blood-worker
+/rust-worker
+/socket-probe
+/hello

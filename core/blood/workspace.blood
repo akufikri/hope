@@ -1,0 +1,3 @@
+Workspace {
+    members: ["planner", "scheduler", "policy", "cli"]
+}
