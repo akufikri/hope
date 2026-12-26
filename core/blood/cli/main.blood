@@ -158,6 +158,63 @@ priv fn cmd_doctor(g: GlobalOpts) -> u8 needs { std.os.Libc, std.sys.Stdio, std.
     0
 }
 
+priv fn harness_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn find_benchmark_harness() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOPE_BENCHMARK_HARNESS") {
+        .Some(p) => if harness_exists(p) { return .Some(p) },
+        .None => (),
+    }
+    if harness_exists("benchmarks/harness.py") { return .Some("benchmarks/harness.py") }
+    .None
+}
+
+priv fn u64_text(n: u64) -> str {
+    let s: str = ""
+    s.push_u64(n)
+    s
+}
+
+priv fn cmd_benchmark(args: BenchmarkArgs) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs } fails { CliError } {
+    let harness: str = match find_benchmark_harness() {
+        .Some(p) => p,
+        .None => fail .Environment { message: "benchmark harness not found: run from the Hope repository root (benchmarks/harness.py) or set HOPE_BENCHMARK_HARNESS" },
+    }
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, harness)
+    std.sys.arg(mut cmd, "--baseline")
+    std.sys.arg(mut cmd, args.baseline.clone())
+    std.sys.arg(mut cmd, "--workload")
+    std.sys.arg(mut cmd, args.workload.clone())
+    std.sys.arg(mut cmd, "--repetitions")
+    std.sys.arg(mut cmd, u64_text(args.repetitions))
+    std.sys.arg(mut cmd, "--seed")
+    std.sys.arg(mut cmd, u64_text(args.seed))
+    std.sys.arg(mut cmd, "--cache-mode")
+    std.sys.arg(mut cmd, args.cache_mode.clone())
+    std.sys.arg(mut cmd, "--artifact")
+    std.sys.arg(mut cmd, args.artifact.clone())
+    match args.out {
+        .Some(p) => {
+            std.sys.arg(mut cmd, "--out")
+            std.sys.arg(mut cmd, p)
+        },
+        .None => (),
+    }
+    if args.dry_run { std.sys.arg(mut cmd, "--dry-run") }
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail .Environment { message: "cannot execute python3 for benchmark harness" },
+    }
+    if out.stderr.len() > 0 { print_stderr(out.stderr.clone()) }
+    if out.stdout.len() > 0 { write_stdout(out.stdout.clone())? }
+    match out.status {
+        .Code { code } => code,
+        _ => EXIT_COORDINATOR,
+    }
+}
+
 priv fn cmd_build(g: GlobalOpts, args: BuildArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Fs } fails { CliError } {
     let socket: str = resolve_socket_for(g)?
     let workspace: str = workspace_path(args.workspace.clone())?
@@ -293,6 +350,7 @@ pub fn execute(parsed: Parsed) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys
             }
             cmd_simple(global, "governor.set", params.finish())?
         },
+        .Benchmark { args } => cmd_benchmark(args)?,
     }
 }
 
