@@ -236,6 +236,23 @@ CANCEL_AGAIN="$("$CLIENT" --socket "$SOCK1" session.cancel "{\"session_id\":\"$S
 [ "$(printf '%s' "$CANCEL_AGAIN" | jq -r '.session.state')" = "CANCELLED" ] || fail "cancel not idempotent"
 pass "running build cancel terminates owned process tree, confirms cleanup, is idempotent (pid $SLOW_PID dead)"
 
+HELLO1="$("$CLIENT" --socket "$SOCK1" hello)"
+printf '%s' "$HELLO1" | jq -e '.capabilities | index("governor.set")' >/dev/null || fail "hello missing governor.set capability"
+GOV_BEFORE="$("$CLIENT" --socket "$SOCK1" governor.snapshot)"
+GEN_BEFORE="$(printf '%s' "$GOV_BEFORE" | jq -r '.governor.generation')"
+BAD_SET="$("$CLIENT" --socket "$SOCK1" governor.set '{"max_memory_bytes":0}' 2>&1 >/dev/null || true)"
+[ "$(printf '%s' "$BAD_SET" | jq -r '.error.code // empty')" = "HOPE_REQUEST_INVALID" ] || fail "governor.set zero cap must fail HOPE_REQUEST_INVALID: $BAD_SET"
+EMPTY_SET="$("$CLIENT" --socket "$SOCK1" governor.set '{}' 2>&1 >/dev/null || true)"
+[ "$(printf '%s' "$EMPTY_SET" | jq -r '.error.code // empty')" = "HOPE_REQUEST_INVALID" ] || fail "governor.set empty must fail HOPE_REQUEST_INVALID: $EMPTY_SET"
+GOV_SET="$("$CLIENT" --socket "$SOCK1" governor.set '{"max_memory_bytes":1073741824,"cpu_cap_units":3,"safety_reserve_bytes":0,"disk_reserve_bytes":1048576}')"
+printf '%s' "$GOV_SET" | jq -e --argjson gen "$GEN_BEFORE" '.changed == true and .governor.capacity.memory_bytes == 1073741824 and .governor.capacity.memory_cap_bytes == 1073741824 and .governor.capacity.safety_reserve_bytes == 0 and .governor.capacity.disk_reserve_bytes == 1048576 and .governor.generation == ($gen + 1)' >/dev/null \
+    || fail "governor.set result unexpected: $GOV_SET"
+GEN_AFTER=$((GEN_BEFORE + 1))
+GOV_AGAIN="$("$CLIENT" --socket "$SOCK1" governor.set '{"max_memory_bytes":1073741824,"cpu_cap_units":3,"safety_reserve_bytes":0,"disk_reserve_bytes":1048576}')"
+printf '%s' "$GOV_AGAIN" | jq -e --argjson gen "$GEN_AFTER" '.changed == false and .governor.generation == $gen' >/dev/null \
+    || fail "governor.set idempotent result unexpected: $GOV_AGAIN"
+pass "governor.set protocol updates caps atomically, is idempotent, rejects empty/zero params, hello advertises capability"
+
 SUMMARY1="$("$CLIENT" --socket "$SOCK1" report.get)"
 [ "$(printf '%s' "$SUMMARY1" | jq -r '.sessions.by_state.SUCCEEDED')" -ge 3 ] || fail "summary SUCCEEDED count"
 [ "$(printf '%s' "$SUMMARY1" | jq -r '.sessions.active')" = "0" ] || fail "summary active sessions not zero"

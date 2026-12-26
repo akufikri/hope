@@ -52,7 +52,7 @@ Result:
 ```json
 {"server":"hope-coordinator","version":"0.1.0","protocol_version":1,
  "coordinator_pid":1234,"capabilities":["session.control","governor.snapshot",
- "events.subscribe","report.get","policy.rust-fallback","policy.worker",
+ "governor.set","events.subscribe","report.get","policy.rust-fallback","policy.worker",
  "adapter.rn-expo","adapter.flutter","adapter.kotlin","artifact.verify"],
  "policy":{"engine":"rust-fallback","healthy":true}}
 ```
@@ -162,6 +162,35 @@ cpu_cap_units, disk_reserve_bytes}, reserved_memory_bytes, reserved_cpu_units,
 available_memory_bytes, available_cpu_units, disk_available_bytes, disk_capacity_bytes,
 active_reservations, heavy_reservations`.
 
+### `governor.set`
+Params: at least one of:
+- `max_memory_bytes` (u64 > 0): configured memory cap.
+- `cpu_cap_units` (u32 > 0): configured logical CPU cap.
+- `safety_reserve_bytes` (u64, 0 allowed): memory reserve held back from capacity.
+- `disk_reserve_bytes` (u64, 0 allowed): disk reserve held back from disk capacity.
+
+The update is applied atomically under the governor's operation lock. Capacity is
+recomputed with the existing telemetry inputs; changes that would lower
+memory or CPU capacity below active reservations fail with `HOPE_REQUEST_INVALID`
+and leave config, generation, reservations and events untouched. A change that
+reconfigures policy increments `governor.generation` (making older snapshots
+stale), preserves active reservations, emits `governor.policy_changed`, and wakes
+the admission engine. An identical update returns `"changed":false` without
+bumping generation or emitting an event. Updates are runtime-only and reset to
+CLI flags/defaults after coordinator restart.
+
+Result:
+```json
+{"governor": GovernorSnapshot,
+ "changed": true,
+ "policy":{"engine":"...","healthy":true}}
+```
+Event payload (`governor.policy_changed`): `{changed, requested{max_memory_bytes,
+cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes}, previous_generation,
+generation, memory_cap_bytes, cpu_cap_units, memory_capacity_bytes,
+cpu_capacity_units, disk_capacity_bytes, reserved_memory_bytes,
+reserved_cpu_units}`.
+
 ### `report.get`
 Params: optional `{"session_id":"..."}`.
 - With session id: `{"kind":"session","generated_at":ms,"session":SessionView,
@@ -210,6 +239,8 @@ Result:
   verifier_path, output_excerpt}]}` or `{verified:false, code, message, artifacts:[paths]}`.
 - `governor.pressure_changed` — serialized `PressureUpdate` (`state`, `previous`, `raw`,
   `changed`, `unknown`, `signals`, `generation`).
+- `governor.policy_changed` — emitted when `governor.set` changes the runtime policy
+  config; payload documented above.
 - `policy.worker_ready` / `policy.worker_failed` / `policy.fallback_activated` — policy worker
   lifecycle (`worker`, `attempt`, `max_retries`, `reason`).
 - `policy.proposal_applied` — emitted after a proposal from the policy worker (or Rust fallback or

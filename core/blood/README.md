@@ -193,6 +193,8 @@ hope sessions resume SESSION_ID
 hope sessions cancel SESSION_ID
 hope report SESSION_ID [--format json|text]
 hope governor snapshot
+hope governor set [--max-memory SIZE] [--cpu-cap-units N] \
+                  [--safety-reserve SIZE] [--disk-reserve SIZE]
 ```
 
 - `doctor` connects, performs `hello`, calls `governor.snapshot`, and prints one
@@ -210,9 +212,14 @@ hope governor snapshot
 - `report ID` calls `report.get`; `--format json` (default) prints the raw result
   JSON, `--format text` prints stable `key value` lines plus event list.
 - `governor snapshot` calls `governor.snapshot` and prints result JSON.
-- `governor set` is rejected with a clear unsupported diagnostic and exit 2:
-  IPC protocol v1 has `governor.snapshot` only, no `governor.set` method (checked
-  in `core/rust/crates/ipc/src/protocol.rs`).
+- `governor set` calls `governor.set` and prints result JSON. At least one of
+  `--max-memory SIZE`, `--cpu-cap-units N`, `--safety-reserve SIZE`,
+  `--disk-reserve SIZE` is required; sizes accept binary units (`KiB`, `MiB`,
+  `GiB`, optional `B`) or plain bytes. `--max-memory` and `--cpu-cap-units`
+  must be > 0; reserves may be 0. Invalid values exit 2 before connecting;
+  coordinator rejection (e.g. capacity below active reservations) returns
+  `HOPE_REQUEST_INVALID`, which maps to CLI exit 2. Updates are runtime-only,
+  preserve active reservations, and are not persisted across coordinator restarts.
 - `top` (P1) and `benchmark` (H02/H13) return clear unsupported diagnostics and
   exit 2; no results are fabricated.
 - Secret-looking flags (containing password/passwd/secret/token/keystore/
@@ -290,5 +297,6 @@ Output/exit contract:
 - Blood 0.0.23 has no `read_exact`; exact reads are bounded loops. Persistent
   framed loops were verified for sequential requests; concurrent clients are the
   coordinator's responsibility.
-- `governor set` and `hope top`/`benchmark` are intentionally unsupported rather
-  than simulated.
+- `hope top`/`benchmark` are intentionally unsupported rather than simulated.
+- `governor set` changes in-memory caps only; it does not persist across
+  coordinator restarts (CLI flags/defaults apply again).

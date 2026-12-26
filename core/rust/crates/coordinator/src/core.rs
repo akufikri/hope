@@ -17,10 +17,12 @@ use hope_adapters::{
     detect_project, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
 };
 use hope_governor::{
-    Governor, GovernorError, PressureSample, PressureUpdate, ReservationRequest,
+    Governor, GovernorError, GovernorPolicyUpdate, PressureSample, PressureUpdate,
+    ReservationRequest,
 };
 use hope_ipc::protocol::{
-    codes, METHOD_EVENTS_SUBSCRIBE, METHOD_GOVERNOR_SNAPSHOT, METHOD_HELLO, METHOD_REPORT_GET,
+    codes, METHOD_EVENTS_SUBSCRIBE, METHOD_GOVERNOR_SET, METHOD_GOVERNOR_SNAPSHOT, METHOD_HELLO,
+    METHOD_REPORT_GET,
     METHOD_SESSION_CANCEL, METHOD_SESSION_LIST, METHOD_SESSION_PAUSE, METHOD_SESSION_RESUME,
     METHOD_SESSION_STATUS, METHOD_SESSION_SUBMIT, PROTOCOL_VERSION,
 };
@@ -240,6 +242,40 @@ fn optional_string(
             Ok(Some(s.clone()))
         }
         Some(_) => Err(invalid(format!("param {key:?} must be a string"))),
+    }
+}
+
+fn reject_unknown_params(params: &Value, allowed: &[&str]) -> Result<(), RpcError> {
+    if let Some(map) = params.as_object() {
+        for key in map.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(invalid(format!("unknown param {key:?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn optional_u64(params: &Value, key: &str) -> Result<Option<u64>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+            invalid(format!("param {key:?} must be an unsigned integer"))
+        }),
+    }
+}
+
+fn optional_u32(params: &Value, key: &str) -> Result<Option<u32>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let n = value.as_u64().ok_or_else(|| {
+                invalid(format!("param {key:?} must be an unsigned integer"))
+            })?;
+            u32::try_from(n).map(Some).map_err(|_| {
+                invalid(format!("param {key:?} exceeds u32 range"))
+            })
+        }
     }
 }
 
@@ -591,6 +627,7 @@ impl Core {
             "capabilities": [
                 "session.control",
                 "governor.snapshot",
+                "governor.set",
                 "events.subscribe",
                 "report.get",
                 "policy.rust-fallback",
@@ -1152,6 +1189,73 @@ impl Core {
         }))
     }
 
+    fn handle_governor_set(&self, request: &Request) -> Result<Value, RpcError> {
+        let params = &request.params;
+        reject_unknown_params(
+            params,
+            &[
+                "max_memory_bytes",
+                "cpu_cap_units",
+                "safety_reserve_bytes",
+                "disk_reserve_bytes",
+            ],
+        )?;
+        let update = GovernorPolicyUpdate {
+            memory_cap_bytes: optional_u64(params, "max_memory_bytes")?,
+            cpu_cap_units: optional_u32(params, "cpu_cap_units")?,
+            safety_reserve_bytes: optional_u64(params, "safety_reserve_bytes")?,
+            disk_reserve_bytes: optional_u64(params, "disk_reserve_bytes")?,
+        };
+        if update.is_empty() {
+            return Err(invalid(
+                "governor.set requires at least one of max_memory_bytes, cpu_cap_units, safety_reserve_bytes, disk_reserve_bytes",
+            ));
+        }
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.governor.snapshot();
+        let outcome = self
+            .governor
+            .apply_policy_update(&update)
+            .map_err(governor_err)?;
+        if outcome.changed {
+            let payload = json!({
+                "changed": true,
+                "requested": {
+                    "max_memory_bytes": update.memory_cap_bytes,
+                    "cpu_cap_units": update.cpu_cap_units,
+                    "safety_reserve_bytes": update.safety_reserve_bytes,
+                    "disk_reserve_bytes": update.disk_reserve_bytes,
+                },
+                "previous_generation": before.generation,
+                "generation": outcome.snapshot.generation,
+                "memory_cap_bytes": outcome.snapshot.capacity.memory_cap_bytes,
+                "cpu_cap_units": outcome.snapshot.capacity.cpu_cap_units,
+                "memory_capacity_bytes": outcome.snapshot.capacity.memory_bytes,
+                "cpu_capacity_units": outcome.snapshot.capacity.cpu_units,
+                "disk_capacity_bytes": outcome.snapshot.disk_capacity_bytes,
+                "reserved_memory_bytes": outcome.snapshot.reserved_memory_bytes,
+                "reserved_cpu_units": outcome.snapshot.reserved_cpu_units,
+            });
+            let record = self
+                .journal
+                .append_event(None, "governor.policy_changed", &payload, now_ms())
+                .map_err(state_err)?;
+            self.publish_record(record);
+        }
+        drop(_guard);
+        if outcome.changed {
+            self.wake_engine();
+        }
+        Ok(json!({
+            "governor": outcome.snapshot,
+            "changed": outcome.changed,
+            "policy": {
+                "engine": self.policy_name(),
+                "healthy": self.policy_healthy(),
+            }
+        }))
+    }
+
     fn handle_report_get(&self, request: &Request) -> Result<Value, RpcError> {
         let now = now_ms();
         let session_id = optional_string(&request.params, "session_id", 128)?;
@@ -1350,6 +1454,7 @@ impl Core {
             METHOD_SESSION_RESUME => HandlerOutcome::Reply(self.handle_resume(&request)),
             METHOD_SESSION_CANCEL => HandlerOutcome::Reply(self.handle_cancel(&request)),
             METHOD_GOVERNOR_SNAPSHOT => HandlerOutcome::Reply(self.handle_governor_snapshot()),
+            METHOD_GOVERNOR_SET => HandlerOutcome::Reply(self.handle_governor_set(&request)),
             METHOD_REPORT_GET => HandlerOutcome::Reply(self.handle_report_get(&request)),
             METHOD_EVENTS_SUBSCRIBE => HandlerOutcome::Stream(self.handle_subscribe(&request)),
             other => HandlerOutcome::Reply(Err(RpcError::new(

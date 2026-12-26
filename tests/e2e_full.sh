@@ -498,6 +498,27 @@ DISTINCT="$(for p in $CPIDS; do echo "$p"; done | sort -u | wc -l | tr -d ' ')"
 [ "$DISTINCT" -eq 4 ] || fail "expected 4 distinct build pids, got $CPIDS"
 pass "four concurrent slow builds are all RUNNING simultaneously with distinct live pids via Blood proposals ($CPIDS)"
 
+# Runtime policy update via Blood CLI: unsafe lowering is rejected while
+# sessions run, then a safe cap change applies and preserves reservations.
+GOV_PRE="$("$CLIENT" --socket "$SOCK1" governor.snapshot)"
+PRE_GEN="$(printf '%s' "$GOV_PRE" | jq -r '.governor.generation')"
+PRE_RES="$(printf '%s' "$GOV_PRE" | jq -r '.governor.reserved_memory_bytes')"
+[ "$PRE_RES" -gt 0 ] || fail "expected active reserved memory before governor.set rejection test: $GOV_PRE"
+set +e
+"$BLOOD_CLI" --home "$HOME1" governor set --max-memory 32MiB --safety-reserve 0 > "$TMP/gset-err.json" 2> "$TMP/gset-err.err"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || fail "governor set lowering capacity below reservations expected exit 2 (HOPE_REQUEST_INVALID maps to usage), got $RC: $(cat "$TMP/gset-err.err")"
+grep -q 'HOPE_REQUEST_INVALID' "$TMP/gset-err.err" || fail "governor set unsafe rejection missing HOPE_REQUEST_INVALID: $(cat "$TMP/gset-err.err")"
+GOV_AFTER_ERR="$("$CLIENT" --socket "$SOCK1" governor.snapshot)"
+printf '%s' "$GOV_AFTER_ERR" | jq -e --argjson gen "$PRE_GEN" '.governor.generation == $gen and .governor.reserved_memory_bytes > 0' >/dev/null \
+    || fail "rejected governor.set mutated governor state: $GOV_AFTER_ERR"
+for sid in $CIDS; do
+    st="$("$CLIENT" --socket "$SOCK1" session.status "{\"session_id\":\"$sid\"}")"
+    [ "$(printf '%s' "$st" | jq -r '.session.state')" = "RUNNING" ] || fail "rejected governor.set disturbed session $sid"
+done
+pass "governor.set below active reservations is rejected with exit 2 HOPE_REQUEST_INVALID and leaves generation/reservations/sessions untouched"
+
 # Cancel all four concurrent sessions via hope sessions cancel.
 for sid in $CIDS; do
     CANCEL_OUT="$("$BLOOD_CLI" --home "$HOME1" sessions cancel "$sid")"
@@ -521,6 +542,22 @@ for p in $CPIDS; do
 done
 pass "hope sessions cancel terminates all four concurrent builds, cleanup confirmed, CLI exits 6, pids dead"
 
+PRE_SET_GOV="$("$CLIENT" --socket "$SOCK1" governor.snapshot)"
+PRE_SET_GEN="$(printf '%s' "$PRE_SET_GOV" | jq -r '.governor.generation')"
+SET_OUT="$("$BLOOD_CLI" --home "$HOME1" governor set --max-memory 256MiB --safety-reserve 0)"
+printf '%s' "$SET_OUT" | jq -e --argjson gen "$PRE_SET_GEN" '.changed == true and .governor.capacity.memory_cap_bytes == 268435456 and .governor.capacity.memory_bytes == 268435456 and .governor.capacity.safety_reserve_bytes == 0 and .governor.reserved_memory_bytes == 0 and .governor.generation == ($gen + 1)' >/dev/null \
+    || fail "governor set output unexpected: $SET_OUT"
+SET_GEN="$(printf '%s' "$SET_OUT" | jq -r '.governor.generation')"
+SET_AGAIN="$("$BLOOD_CLI" --home "$HOME1" governor set --max-memory 256MiB --safety-reserve 0)"
+printf '%s' "$SET_AGAIN" | jq -e --argjson gen "$SET_GEN" '.changed == false and .governor.generation == $gen and .governor.capacity.memory_bytes == 268435456' >/dev/null \
+    || fail "idempotent governor set output unexpected: $SET_AGAIN"
+set +e
+"$BLOOD_CLI" --home "$HOME1" governor set --max-memory 0 > "$TMP/gset-bad.json" 2> "$TMP/gset-bad.err"
+RC=$?
+set -e
+[ "$RC" -eq 2 ] || fail "governor set invalid size expected exit 2, got $RC: $(cat "$TMP/gset-bad.err")"
+pass "Blood CLI governor set applies runtime policy, is idempotent, validates args, and updates governor state"
+
 # Global events: Blood proposals really drive admission, no fallback, no policy-worker rejections.
 fetch_events "$SOCK1" > "$TMP/events1.ndjson"
 grep -q '"type":"policy.worker_ready"' "$TMP/events1.ndjson" || fail "missing policy.worker_ready event"
@@ -542,6 +579,8 @@ for sid in $CIDS; do
 done
 jq -s 'map(select(.type == "policy.proposal_rejected")) | all(.payload.source == "governor")' "$TMP/events1.ndjson" >/dev/null \
     || fail "unexpected rejection source (Blood proposals should only ever be stale-rejected by governor authority)"
+jq -s --argjson gen "$PRE_SET_GEN" 'map(select(.type == "governor.policy_changed")) | length == 1 and (.[0].payload.changed == true and .[0].payload.memory_cap_bytes == 268435456 and .[0].payload.previous_generation == $gen and .[0].payload.generation == ($gen + 1))' "$TMP/events1.ndjson" >/dev/null \
+    || fail "governor.policy_changed event missing or malformed: $(jq -c -s 'map(select(.type == "governor.policy_changed"))' "$TMP/events1.ndjson")"
 pass "events prove Blood policy proposals drive admission (source=policy-worker, candidate_id=blood-policy-*, all 4 concurrent sessions, stale rejections only by governor)"
 
 LIST_END="$("$BLOOD_CLI" --home "$HOME1" sessions list)"
