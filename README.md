@@ -22,12 +22,14 @@ is no mandatory cloud, telemetry, frontend, or HTTP backend.
 ## Contents
 
 - [Status](#status)
-- [Architecture](#architecture)
-- [Quick start](#quick-start)
+- [Project flow](#project-flow)
+- [Install](#install)
+- [Quick start for developers](#quick-start-for-developers)
 - [Requirements](#requirements)
 - [CLI usage](#cli-usage)
 - [Gradle tuning and profiles](#gradle-tuning-and-profiles)
 - [Benchmark results](#benchmark-results)
+- [Roadmap](#roadmap)
 - [Repository layout](#repository-layout)
 - [Verification](#verification)
 - [Current limits](#current-limits)
@@ -40,10 +42,13 @@ is no mandatory cloud, telemetry, frontend, or HTTP backend.
 Pre-alpha local-first build orchestrator. The Blood CLI/policy worker, Rust
 coordinator, telemetry, governor/state, Android adapters, verified-artifact
 cache, OpenTUI dashboard, installer, and real Android SDK/Gradle smoke are
-implemented. H13 B0–B4 benchmark results are published below and in
-[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md), but the proposed scheduling
-gates failed; public release and H14 private alpha remain blocked pending a
-scope/pivot decision. Design documents in `docs/` are tracked.
+implemented. The first source pre-release, [`v0.1.0`](https://github.com/akufikri/hope/releases/tag/v0.1.0),
+is available on GitHub; it is a source snapshot, not prebuilt binaries. H13
+and H13.1 benchmark results are published below and in [`benchmarks/`](benchmarks/);
+the proposed memory and responsiveness gates still fail, so H14 private alpha
+and stable public performance claims remain blocked pending the work plan in
+issue [#43](https://github.com/akufikri/hope/issues/43). Design documents in
+`docs/` are tracked.
 
 ## Design docs
 
@@ -94,7 +99,91 @@ Blood policy worker  (hope_policy: pure scheduler proposals)
 - **Protocols (`protocol/`)**: `ipc-v1.md` (local Unix-socket contract) and
   `policy-worker-v1.md` (framed stdio worker contract).
 
-## Quick start
+## Project flow
+
+```text
+Developer / CI
+  │  hope plan / build / sessions / top / doctor
+  ▼
+Hope CLI (Blood) ── Unix socket IPC v1 ──► Hope Rust coordinator
+                                               ├─ Blood policy worker (proposals)
+                                               ├─ Rust admission authority (budget, reservations, pressure)
+                                               ├─ Process supervisor (owned process groups, cleanup)
+                                               ├─ Adapter + toolchain resolver (RN/Expo, Kotlin, Flutter)
+                                               ├─ Artifact verifier (apksigner / jarsigner)
+                                               └─ State journal + verified-artifact cache (opt-in)
+                                                              │
+                                                              ▼
+                                                    Gradle wrapper / existing Android toolchain
+                                                              │
+                                                              ▼
+                                                    APK/AAB + report (CLI, report, hope top)
+```
+
+The coordinator is the only process that owns reservations, state and child
+process cleanup. Blood proposes scheduling decisions; Rust validates and
+enforces them. The CLI/TUI never runs a shell-based build command.
+
+## Install
+
+Install from a clone of this repository. The installer fetches the SHA-256
+pinned OpenTUI 0.9.19 native library, builds the Rust coordinator/client/top
+and Blood CLI/policy binaries, installs command symlinks into `~/.local/bin`
+(override with `--prefix`), and starts a persistent per-user coordinator service
+on macOS (launchd) or Linux (systemd user unit):
+
+```sh
+git clone https://github.com/akufikri/hope.git
+cd hope
+./install.sh
+```
+
+Prerequisites: macOS arm64 or Linux x86_64, Rust/Cargo, the Blood compiler
+`0.0.23`, `git`, `curl`, `unzip`, `jq` and Python 3. Android builds need an
+Android SDK (`platforms/android-36`, `build-tools/36.0.0`), JDK 17+ and Gradle
+8.14 only when building that project; Hope never installs SDKs or modifies
+application files. See [Requirements](#requirements) for the full list. The
+current GitHub release `v0.1.0` is source-only; no prebuilt binaries are
+published yet.
+
+Open a new terminal (or reload your shell) and verify the install:
+
+```sh
+hash -r                         # current shell may cache the old command lookup
+export PATH="$HOME/.local/bin:$PATH"   # only if ~/.local/bin is not already in PATH
+hope doctor                     # hello + coordinator + toolchain report
+hope daemon status
+hope top --once                 # plain snapshot; no TUI needed
+hope top                        # interactive OpenTUI dashboard
+```
+
+If `hope: command not found`, add `export PATH="$HOME/.local/bin:$PATH"` to
+`~/.zshrc` (or `~/.bashrc`) and reopen the shell. The installer prints the same
+PATH note when needed. If no launchd or systemd user manager is available,
+`./install.sh --no-service` installs symlinks only; start the coordinator with
+`hope daemon start` or the printed foreground command before calling `hope top`.
+Runtime state defaults to `$HOPE_HOME` or `$HOME/.hope`; logs are written under
+`$HOME/.hope/coordinator.*.log`.
+
+Installer options and maintenance:
+
+```sh
+./install.sh --help
+./install.sh --prefix /custom/bin --home /custom/state
+./install.sh --no-service        # install symlinks only; no service manager changes
+./install.sh --debug             # use debug Rust binaries
+./install.sh --skip-build        # reuse existing binaries
+
+git pull --ff-only && ./install.sh   # re-run after pulling updates
+./install.sh --uninstall             # remove symlinks and the user service
+```
+
+Use `hope daemon status`, `hope daemon ping`, or `hope info` when a command
+cannot connect; inspect `$HOME/.hope/coordinator.err.log` for service errors.
+For a foreground coordinator without a service manager, run the command printed
+by `install.sh`, or `hope-coordinator --home "$HOME/.hope" --policy-worker "$(command -v hope-policy)"`.
+
+## Quick start for developers
 
 Rust workspace (fetch the OpenTUI 0.9.19 native library once first; it is
 SHA-256 pinned by the script and extracted to git-ignored `vendor/opentui-native`):
@@ -160,24 +249,6 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
   and `build-tools/36.0.0`, JDK 17+ (`bin/java`, `bin/jarsigner`), Gradle 8.14
   on `PATH` to generate wrappers, and network/warm caches for Gradle 8.14,
   AGP 8.12.0 and Kotlin plugin 2.2.21
-
-## Install
-
-One command builds the Blood CLI, Rust coordinator/dashboard/client, fetches the
-pinned OpenTUI native library, installs command symlinks into `~/.local/bin`
-(`hope`, `hope-top`, `hope-coordinator`, `hope-client`, `hope-policy`, `hope-admin`), and
-starts a persistent per-user coordinator service (launchd on macOS; systemd
-user unit on Linux):
-
-```sh
-./install.sh
-hope daemon status
-hope top
-```
-
-Options: `--prefix DIR`, `--home DIR`, `--debug`, `--skip-build`,
-`--no-service`, `--uninstall`. The installer is idempotent; re-run it after
-pulling updates. No manual symlink or LaunchAgent editing is required.
 
 ## CLI usage
 
@@ -380,6 +451,25 @@ and `energy_joules` are `null` (not measured). Do not claim a performance
 advantage from this run; next step is a scope/pivot decision or Gradle tuning
 changes before rerunning B0–B4.
 
+## Roadmap
+
+Status as of 2026-12-27. The executable task plan is issue
+[#43](https://github.com/akufikri/hope/issues/43); tracking board:
+[Hope Roadmap](https://github.com/users/akufikri/projects/4).
+
+| Stage | Status | Focus |
+|---|---|---|
+| `v0.1.0` source pre-release | Available | Local install, CLI/TUI, coordinator/Blood worker, adapters, verified-artifact cache, benchmark harness; source snapshot only |
+| P0 — H13.2 performance adjustments | In progress | Representative RN/Expo/TamuLIGS workload, calibrated measurement, effective Gradle/JVM tuning, target-aware memory admission and stress validation |
+| P0 — H14 private alpha | Blocked | 10–20 external testers; remains blocked until H13.2 gates pass or scope is explicitly changed |
+| P1 — Platform and adapter hardening | Planned | Linux hardening, Flutter/Kotlin adapter depth, cache/SSD experiments, TUI refinements |
+| P2 — Research | Deferred | Windows support (#14) and deeper Gradle integration/independent engine evaluation (#15) |
+
+The roadmap is not a promise of performance parity: H13.1 memory and
+responsiveness gates failed, and the audit in #43 explains why the benchmark
+fixture and probe must be corrected before claiming improvements. See
+[`docs/ROADMAP.md`](docs/ROADMAP.md) for the design-level roadmap.
+
 ## Repository layout
 
 ```text
@@ -424,7 +514,9 @@ Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
 Most execution tests use the fake toolchain in `fixtures/`. Real Gradle/AGP
 Android builds are exercised on macOS by `tests/e2e_real_toolchain.sh`; full
-React Native/Expo JS bundling and real Flutter builds remain unverified.
+React Native/Expo JS bundling and real Flutter builds remain unverified. The
+benchmark fixture `fixtures/real-toolchain/rn-expo-app` is a small Kotlin-only
+Android project (no RN/Expo plugin, Hermes/JS bundle, NDK or CMake); see #43.
 
 ## Current limits
 
@@ -485,13 +577,15 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   coordinator restart returns to CLI flags/defaults.
 - **Planner/scheduler constants** (demand margins, priority weights, aging) are
   provisional heuristics, not benchmarked measurements.
-- **Benchmark status:** [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
-  publishes measured H13 B0–B4 results, raw data and environment metadata for
-  MacBookAir10,1 (Apple M1, 8 GiB, macOS 27.2.1: 25/25 runs verified). The
-  scheduling gates are **not met**: B3/B4 makespan regressed about +138/+140%
-  vs B1 and peak RSS was higher; swap growth could not be demonstrated on a
-  zero-swap baseline. Public release and H14 private alpha remain blocked
-  pending a scope/pivot decision; disk I/O and energy are reported as null.
+- **Benchmark status:** [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) and
+  [`benchmarks/RESULTS-H13.1.md`](benchmarks/RESULTS-H13.1.md) publish measured
+  B0–B4/B3P/B4P results, raw data and environment metadata for MacBookAir10,1
+  (Apple M1, 8 GiB, macOS 27.2.1: 25/25 runs verified). H13.1 memory and
+  responsiveness gates are **not met** (B4P peak RSS `1086.1 MiB`, p95
+  `5.864 ms`; targets are `831.84 MiB` and `4.606 ms`); the audit in #43
+  tracks representative workloads, calibrated measurement and scheduling fixes.
+  Stable public performance claims and H14 private alpha remain blocked;
+  disk I/O and energy are reported as null.
 - **Extended commands:** P1/P2 admin groups (`adapters`, `projects`, `config`,
   `artifacts`, `recovery`, `security`, `logs export/prune`, `daemon logs/gc`,
   `cache inspect/list/verify/prune/gc`, `sessions attach/retry/priority/history/export`,
