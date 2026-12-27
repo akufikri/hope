@@ -1230,7 +1230,8 @@ pub fn resolve_toolchain(
 
 /// Effective Gradle launch policy applied without mutating project files.
 /// `tuned` matches the H13 optimized-Gradle parity profile: parallel task
-/// execution with bounded workers, Gradle build-cache, and a bounded JVM heap.
+/// execution with bounded workers, Gradle build-cache, and launcher JVM options.
+/// Gradle's build daemon may use different JVM arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GradleTuning {
     pub enabled: bool,
@@ -1301,8 +1302,8 @@ pub fn apply_gradle_tuning(plan: &mut BuildPlan, tuning: &GradleTuning) -> bool 
     if !plan.args.iter().any(|a| a.starts_with("--max-workers")) {
         plan.args.push(format!("--max-workers={}", tuning.max_workers));
     }
-    // A finite JVM heap avoids unbounded daemon/worker growth and matches the
-    // optimized-Gradle baseline; no project file is modified.
+    // Launcher JVM options match the optimized-Gradle baseline without
+    // modifying project files; daemon and worker heaps may differ.
     plan.gradle_tuning = Some(tuning.clone());
     plan.fingerprint = format!("{}:gradle:{}", plan.fingerprint, tuning.key());
     true
