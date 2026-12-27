@@ -40,6 +40,17 @@ production claim is made and no real Android SDK/Gradle smoke has been run yet.
 Design documents in `docs/` are local-only design material and are not tracked
 in git in this repository state.
 
+## Design docs
+
+The design set lives in [`docs/`](docs/): [PRD](docs/PRD.md),
+[TRD](docs/TRD.md), [SPEC](docs/SPEC.md), [SPEC-TASK](docs/SPEC-TASK.md),
+[BENCHMARK-SPEC](docs/BENCHMARK-SPEC.md), [CLI-SPEC](docs/CLI-SPEC.md),
+[IPC-PROTOCOL](docs/IPC-PROTOCOL.md), [DATABASE-DESIGN](docs/DATABASE-DESIGN.md),
+[SECURITY](docs/SECURITY.md), [TESTING-STRATEGY](docs/TESTING-STRATEGY.md),
+and [BLOOD-FEASIBILITY-RESULT](docs/BLOOD-FEASIBILITY-RESULT.md). Targets
+and measurements marked proposed remain provisional until linked evidence is
+committed.
+
 ## Architecture
 
 ```text

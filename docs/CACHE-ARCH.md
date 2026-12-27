@@ -1,0 +1,3 @@
+# Cache architecture
+MVP delegates to existing Gradle and framework caches; avoid unsafe duplication. Future CAS uses BLAKE3 content digests, optional Zstandard compression and SQLite metadata. Key includes complete declared inputs, toolchain versions, flags, ABI, variant, environment allowlist and adapter version. Unknown or non-hermetic tasks are not cacheable. Never share signing secrets or signed artifacts across trust boundaries.
+Singleflight only for identical verified keys; stage temporary files, verify digest, atomically rename and commit metadata; recover orphan staging files. Leases protect active entries; bounded LRU eviction runs only under low pressure. Test concurrent writes, interrupted commits, tampering, changed compiler and eviction races.
