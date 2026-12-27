@@ -104,6 +104,12 @@ fixture/protocol. Gradle wrapper generation uses the installed Gradle binary.
   of the coordinator and its descendants after the readiness check, before
   profile warm-up. It is not a sustained idle measurement and does not prove
   the idle-memory gate; summed RSS can count shared pages more than once.
+- **Coordinator idle windows**: `hope_idle_before` and `hope_idle_after` each
+  contain 11 coordinator-tree snapshots at 100 ms intervals before profile
+  warm-up and after artifact verification, respectively. They report median
+  and peak RSS and the observed process-count range, or `null` if any snapshot
+  is unavailable. These are approximately one-second windows, exclude CLI and
+  detached processes, and do not establish idle shutdown or the release gate.
 - **Hope coordinator-tree peak RSS**: `hope_peak_coordinator_tree_rss_bytes`
   is the maximum simultaneous RSS sum of the coordinator and its descendants
   during the build. It includes the policy worker and observed build children,

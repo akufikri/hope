@@ -153,6 +153,26 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(harness.process_tree_rss(snapshot, 42), 6144)
         self.assertIsNone(harness.process_tree_rss(snapshot, 99))
 
+    def test_idle_tree_window_and_missing_observations(self):
+        snapshots = [
+            [{"pid": 42, "ppid": 1, "rss": 100}, {"pid": 43, "ppid": 42, "rss": 50}],
+            [{"pid": 42, "ppid": 1, "rss": 200}],
+            [{"pid": 42, "ppid": 1, "rss": 300}, {"pid": 43, "ppid": 42, "rss": 25}],
+        ]
+        with patch.object(harness, "ps_snapshot", side_effect=snapshots), \
+             patch.object(harness.time, "sleep") as sleep:
+            result = harness.sample_idle_tree(42, count=3, interval=0.1)
+        self.assertEqual(result["rss_median_bytes"], 200)
+        self.assertEqual(result["rss_peak_bytes"], 325)
+        self.assertEqual(result["process_count_min"], 1)
+        self.assertEqual(result["process_count_max"], 2)
+        self.assertEqual(sleep.call_count, 2)
+        with patch.object(harness, "ps_snapshot", side_effect=[snapshots[0], None]), \
+             patch.object(harness.time, "sleep"):
+            self.assertIsNone(harness.sample_idle_tree(42, count=3, interval=0.1))
+        with patch.object(harness, "ps_snapshot", return_value=[]):
+            self.assertIsNone(harness.sample_idle_tree(42, count=1, interval=0))
+
     def test_sampler_keeps_missing_process_measurement_unknown(self):
         sampler = harness.Sampler(42, set())
         with patch.object(harness, "ps_snapshot", return_value=None):
