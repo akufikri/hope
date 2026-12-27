@@ -31,6 +31,23 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual({x["condition"] for x in p1["order"]}, {"B0", "B1", "B2", "B3", "B4"})
         self.assertNotEqual([x["condition"] for x in p1["order"]], ["B0"] * 2 + ["B1"] * 2 + ["B2"] * 2 + ["B3"] * 2 + ["B4"] * 2)
 
+    def test_tuned_parity_baseline_and_profile_config(self):
+        class Args:
+            baseline = "tuned-parity"
+            workload = "two-warm-rn"
+            repetitions = 2
+            seed = 7
+            cache_mode = "warm"
+            artifact = "apk"
+        plan = harness.build_plan(Args())
+        self.assertEqual([c["id"] for c in plan["conditions"]], ["B0", "B1", "B2", "B3P", "B4P"])
+        self.assertEqual(plan["conditions_detail"]["B3P"]["gradle_tuning"], "tuned")
+        self.assertTrue(plan["conditions_detail"]["B3P"]["profile_warm"])
+        self.assertEqual(harness.CONDITIONS["B3"]["gradle_tuning"], "off")
+        self.assertFalse(harness.CONDITIONS["B3"]["profile_warm"])
+        self.assertEqual(harness.CONDITIONS["B4P"]["fallback"], False)
+        self.assertEqual(harness.CONDITIONS["B4P"]["gradle_tuning"], "tuned")
+
     def test_summary_reports_medians_ranges_failures(self):
         rows = [
             {"condition": "B1", "condition_name": "tuned-concurrent", "makespan_ms": 100, "success": True,

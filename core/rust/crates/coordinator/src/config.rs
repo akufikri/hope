@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hope_adapters::ToolchainOverrides;
+use hope_adapters::{GradleTuning, ToolchainOverrides};
 use hope_governor::{CapacityInputs, GovernorConfig, PressurePolicy};
 use hope_state::fsutil::ensure_private_dir;
 use hope_telemetry::TelemetrySnapshot;
@@ -25,6 +25,9 @@ pub const DEFAULT_LOG_MAX_LINES: u64 = 400;
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_CACHE_MAX_MB: u64 = 0;
 pub const DEFAULT_CRITICAL_AUTOCANCEL_GRACE_MS: u64 = 0;
+pub const DEFAULT_GRADLE_TUNING: bool = true;
+pub const DEFAULT_GRADLE_MAX_WORKERS: u32 = 2;
+pub const DEFAULT_GRADLE_JVM_XMX_MIB: u64 = 768;
 
 pub const USAGE: &str = "\
 hope-coordinator — local per-user build orchestration core
@@ -66,6 +69,10 @@ OPTIONS:
                                    Opt-in pressure policy: cancel opted-in low-priority
                                    sessions after this Critical-pressure grace period
                                    (default: 0 disabled; never cancels normal/high)
+    --gradle-tuning tuned|off      Gradle launch policy (default: tuned: --parallel,
+                                   --build-cache, bounded workers/heap; off = default Gradle)
+    --gradle-max-workers N         Tuned Gradle worker bound, 1..=64 (default: 2)
+    --gradle-jvm-xmx-mib MB        Tuned Gradle JVM max heap, 256..=8192 (default: 768)
     -h, --help                     Print this help
     -V, --version                  Print version
 
@@ -106,6 +113,7 @@ pub struct CliConfig {
     pub cache_max_bytes: u64,
     pub cache_dir: Option<PathBuf>,
     pub critical_autocancel_grace: Duration,
+    pub gradle_tuning: GradleTuning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +173,9 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
     let mut cache_max_mb = DEFAULT_CACHE_MAX_MB;
     let mut cache_dir: Option<PathBuf> = None;
     let mut critical_autocancel_grace_ms = DEFAULT_CRITICAL_AUTOCANCEL_GRACE_MS;
+    let mut gradle_tuning_enabled = DEFAULT_GRADLE_TUNING;
+    let mut gradle_max_workers = DEFAULT_GRADLE_MAX_WORKERS;
+    let mut gradle_jvm_xmx_mib = DEFAULT_GRADLE_JVM_XMX_MIB;
 
     let mut i = 0;
     while i < args.len() {
@@ -241,6 +252,32 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
             "--critical-autocancel-grace-ms" => {
                 critical_autocancel_grace_ms = parse_u64(&next(arg)?, arg)?;
             }
+            "--gradle-tuning" => {
+                let value = next(arg)?;
+                match value.as_str() {
+                    "tuned" => gradle_tuning_enabled = true,
+                    "off" => gradle_tuning_enabled = false,
+                    other => {
+                        return Err(format!(
+                            "invalid --gradle-tuning value {other:?}; expected tuned or off"
+                        ))
+                    }
+                }
+            }
+            "--gradle-max-workers" => {
+                let v = parse_u64(&next(arg)?, arg)?;
+                if v == 0 || v > 64 {
+                    return Err("--gradle-max-workers must be 1..=64".to_string());
+                }
+                gradle_max_workers = v as u32;
+            }
+            "--gradle-jvm-xmx-mib" => {
+                let v = parse_u64(&next(arg)?, arg)?;
+                if !(256..=8192).contains(&v) {
+                    return Err("--gradle-jvm-xmx-mib must be 256..=8192".to_string());
+                }
+                gradle_jvm_xmx_mib = v;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -284,6 +321,13 @@ pub fn parse_args(args: &[String]) -> Result<(CliAction, Option<CliConfig>), Str
         cache_max_bytes: cache_max_mb.saturating_mul(1024 * 1024),
         cache_dir: cache_dir.map(|p| std::path::absolute(&p).unwrap_or(p)),
         critical_autocancel_grace: Duration::from_millis(critical_autocancel_grace_ms),
+        gradle_tuning: GradleTuning {
+            enabled: gradle_tuning_enabled,
+            parallel: true,
+            build_cache: true,
+            max_workers: gradle_max_workers,
+            jvm_xmx_mib: gradle_jvm_xmx_mib,
+        },
     };
     Ok((CliAction::Run, Some(config)))
 }
@@ -322,6 +366,7 @@ pub struct ResolvedConfig {
     pub cache_max_bytes: u64,
     pub cache_dir: PathBuf,
     pub critical_autocancel_grace: Duration,
+    pub gradle_tuning: GradleTuning,
 }
 
 impl CliConfig {
@@ -380,6 +425,7 @@ impl CliConfig {
             cache_max_bytes: self.cache_max_bytes,
             cache_dir,
             critical_autocancel_grace: self.critical_autocancel_grace,
+            gradle_tuning: self.gradle_tuning,
         })
     }
 
@@ -546,4 +592,26 @@ mod tests {
         assert_eq!(inputs.cpu_units, Some(8));
         assert_eq!(inputs.disk_available_bytes, Some(40_000));
     }
+    #[test]
+    fn parses_gradle_tuning_flags_and_defaults() {
+        let (_, cfg) = parse_args(&args(&["--home", "/tmp/hope-tuning"])).unwrap();
+        let t = cfg.unwrap().gradle_tuning;
+        assert!(t.enabled);
+        assert!(t.parallel);
+        assert!(t.build_cache);
+        assert_eq!(t.max_workers, 2);
+        assert_eq!(t.jvm_xmx_mib, 768);
+        let (_, cfg) = parse_args(&args(&[
+            "--home", "/tmp/hope-tuning", "--gradle-tuning", "off",
+            "--gradle-max-workers", "4", "--gradle-jvm-xmx-mib", "1024",
+        ])).unwrap();
+        let t = cfg.unwrap().gradle_tuning;
+        assert!(!t.enabled);
+        assert_eq!(t.max_workers, 4);
+        assert_eq!(t.jvm_xmx_mib, 1024);
+        assert!(parse_args(&args(&["--home", "/tmp/h", "--gradle-tuning", "fast"])).is_err());
+        assert!(parse_args(&args(&["--home", "/tmp/h", "--gradle-max-workers", "0"])).is_err());
+        assert!(parse_args(&args(&["--home", "/tmp/h", "--gradle-jvm-xmx-mib", "128"])).is_err());
+    }
+
 }

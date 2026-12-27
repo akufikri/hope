@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use hope_adapters::{
-    detect_project, discover_artifacts, plan_build, resolve_toolchain, snapshot_outputs, BuildPlan,
-    PlanRequest,
+    apply_gradle_tuning, detect_project, discover_artifacts, plan_build, resolve_toolchain,
+    snapshot_outputs, BuildPlan, PlanRequest,
 };
 use hope_artifact::{verify_artifacts, ArtifactKind, VerificationConfig};
 use hope_governor::{GovernorSnapshot, PressureState};
@@ -434,16 +434,22 @@ fn build_candidates(
     for session in queued {
         let mode = mode_of(&session.spec);
         let priority = effective_session_priority(session).to_string();
-        let fingerprint = session
-            .spec
-            .get("profile_fingerprint")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let profile = if fingerprint.is_empty() {
-            None
-        } else {
-            core.journal().get_profile(fingerprint).ok().flatten()
-        };
+        let profile_keys: [Option<&str>; 2] = [
+            session.spec.get("resource_profile_key").and_then(|v| v.as_str()),
+            session.spec.get("profile_fingerprint").and_then(|v| v.as_str()),
+        ];
+        let mut profile = None;
+        for key in profile_keys.into_iter().flatten() {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(found) = core.journal().get_profile(key).ok().flatten() {
+                if found.peak_estimate > 0 {
+                    profile = Some(found);
+                    break;
+                }
+            }
+        }
         let (memory_bytes, profile_known) = match profile {
             Some(p) if p.peak_estimate > 0 => (
                 mode_memory_margin(mode, p.peak_estimate.max(MIN_PROFILE_MEMORY_BYTES)),
@@ -833,7 +839,7 @@ fn plan_for_session(core: &Core, session: &SessionRecord) -> Result<BuildPlan, (
         .map_err(|e| (e.code().to_string(), e.to_string()))?;
     let toolchain = resolve_toolchain(&workspace, core.toolchain_overrides())
         .map_err(|e| (e.code().to_string(), e.to_string()))?;
-    plan_build(
+    let mut plan = plan_build(
         &project,
         &PlanRequest {
             artifact,
@@ -842,7 +848,9 @@ fn plan_for_session(core: &Core, session: &SessionRecord) -> Result<BuildPlan, (
         },
         &toolchain,
     )
-    .map_err(|e| (e.code().to_string(), e.to_string()))
+    .map_err(|e| (e.code().to_string(), e.to_string()))?;
+    apply_gradle_tuning(&mut plan, core.gradle_tuning());
+    Ok(plan)
 }
 
 const CACHE_SKIP_DIRS: &[&str] = &[".git", ".gradle", "build", "node_modules", ".idea", ".cxx"];
@@ -942,6 +950,10 @@ fn cache_inputs(plan: &BuildPlan) -> Option<Value> {
             env_allow.insert(key.to_string(), json!(val.to_string_lossy()));
         }
     }
+    let mut plan_env = Map::new();
+    for (key, value) in plan.environment() {
+        plan_env.insert(key, json!(value));
+    }
     let sdk = &plan.toolchain.android_sdk;
     let inputs = json!({
         "schema": "hope-verified-artifact-v1",
@@ -954,7 +966,11 @@ fn cache_inputs(plan: &BuildPlan) -> Option<Value> {
         "application_id": plan.application_id,
         "abis": plan.abis,
         "task": plan.task,
+        "args": plan.args,
         "profile_fingerprint": plan.fingerprint,
+        "resource_profile_key": plan.resource_profile_key(),
+        "gradle_tuning": plan.gradle_tuning,
+        "effective_env": plan_env,
         "workspace_digest": workspace_digest,
         "workspace_files": walk.files,
         "workspace_bytes": walk.bytes,
@@ -1056,7 +1072,9 @@ fn record_profile_sample(
         reserved_memory
     }
     .max(MIN_PROFILE_MEMORY_BYTES);
-    let _ = core.journal().upsert_profile(&plan.fingerprint, peak, duration);
+    let _ = core
+        .journal()
+        .upsert_profile(&plan.resource_profile_key(), peak, duration);
 }
 
 fn sample_tree_rss(root_pid: i32, pgid: i32) -> u64 {
@@ -1158,12 +1176,8 @@ fn begin_running(
 fn finish_cancelled_terminal(
     core: &Arc<Core>,
     session_id: &str,
-    plan: &BuildPlan,
     row_id: i64,
     pid: i32,
-    started_at: u64,
-    peak_rss: u64,
-    reserved_memory: u64,
     confirmed: bool,
     remaining: Vec<i32>,
     reason: &str,
@@ -1234,7 +1248,6 @@ fn finish_cancelled_terminal(
         confirmed,
         processes,
     };
-    record_profile_sample(core, plan, started_at, peak_rss, reserved_memory);
     BuildOutcome {
         terminal: terminal_state,
         cleanup: Some(cleanup),
@@ -1245,23 +1258,15 @@ fn finish_cancelled_terminal(
 fn finalize_cancelled_after_exit(
     core: &Arc<Core>,
     session_id: &str,
-    plan: &BuildPlan,
     row_id: i64,
     pid: i32,
-    started_at: u64,
-    peak_rss: u64,
-    reserved_memory: u64,
     reason: &str,
 ) -> BuildOutcome {
     finish_cancelled_terminal(
         core,
         session_id,
-        plan,
         row_id,
         pid,
-        started_at,
-        peak_rss,
-        reserved_memory,
         true,
         Vec::new(),
         reason,
@@ -1273,10 +1278,7 @@ fn finalize_cancellation(
     core: &Arc<Core>,
     session_id: &str,
     process: &mut OwnedProcess,
-    plan: &BuildPlan,
-    started_at: u64,
     peak_rss: u64,
-    reserved_memory: u64,
     readers: Vec<JoinHandle<()>>,
     row_id: i64,
     pid: i32,
@@ -1316,12 +1318,8 @@ fn finalize_cancellation(
     finish_cancelled_terminal(
         core,
         session_id,
-        plan,
         row_id,
         pid,
-        started_at,
-        peak_rss,
-        reserved_memory,
         confirmed,
         remaining,
         reason,
@@ -1428,7 +1426,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 &detail,
                 json!({}),
             );
-            record_profile_sample(core, &plan, started_at, 0, reserved_memory);
             return BuildOutcome {
                 terminal: current_state(core, session_id),
                 cleanup: None,
@@ -1533,10 +1530,7 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
             core,
             session_id,
             &mut process,
-            &plan,
-            started_at,
             peak_rss,
-            reserved_memory,
             readers,
             row_id,
             pid,
@@ -1595,7 +1589,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
             &message,
             json!({"exit_code": exit_code, "signal": exit_signal}),
         );
-        record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
         return BuildOutcome {
             terminal: current_state(core, session_id),
             cleanup: None,
@@ -1605,12 +1598,8 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
         return finalize_cancelled_after_exit(
             core,
             session_id,
-            &plan,
             row_id,
             pid,
-            started_at,
-            peak_rss,
-            reserved_memory,
             "cancel_requested",
         );
     }
@@ -1628,7 +1617,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
             &message,
             json!({"exit_code": exit_code, "signal": exit_signal}),
         );
-        record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
         return BuildOutcome {
             terminal: current_state(core, session_id),
             cleanup: None,
@@ -1656,7 +1644,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                     &format!("cannot transition to VERIFYING: {err}"),
                     json!({}),
                 );
-                record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
                 return BuildOutcome {
                     terminal: current_state(core, session_id),
                     cleanup: None,
@@ -1668,12 +1655,8 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
         return finalize_cancelled_after_exit(
             core,
             session_id,
-            &plan,
             row_id,
             pid,
-            started_at,
-            peak_rss,
-            reserved_memory,
             "cancel_requested",
         );
     }
@@ -1707,7 +1690,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
             &message,
             json!({"artifacts": artifact_paths}),
         );
-        record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
         return BuildOutcome {
             terminal: current_state(core, session_id),
             cleanup: None,
@@ -1745,12 +1727,8 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 return finalize_cancelled_after_exit(
                     core,
                     session_id,
-                    &plan,
                     row_id,
                     pid,
-                    started_at,
-                    peak_rss,
-                    reserved_memory,
                     "cancel_requested",
                 );
             }
@@ -1795,7 +1773,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                         &format!("cannot record SUCCEEDED: {err}"),
                         json!({}),
                     );
-                    record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
                     BuildOutcome {
                         terminal: current_state(core, session_id),
                         cleanup: None,
@@ -1818,12 +1795,8 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 return finalize_cancelled_after_exit(
                     core,
                     session_id,
-                    &plan,
                     row_id,
                     pid,
-                    started_at,
-                    peak_rss,
-                    reserved_memory,
                     "cancel_requested",
                 );
             }
@@ -1857,7 +1830,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                         &format!("{detail} (transition error: {transition_err})"),
                         json!({}),
                     );
-                    record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
                     return BuildOutcome {
                         terminal: current_state(core, session_id),
                         cleanup: None,
@@ -1865,7 +1837,6 @@ fn run_build(core: &Arc<Core>, session_id: &str, handle: &Arc<BuildHandle>) -> B
                 }
             }
             drop(_guard);
-            record_profile_sample(core, &plan, started_at, peak_rss, reserved_memory);
             BuildOutcome {
                 terminal: current_state(core, session_id),
                 cleanup: None,

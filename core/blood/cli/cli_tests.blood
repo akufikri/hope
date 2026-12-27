@@ -82,6 +82,13 @@ test "build accepts --debug and --release shorthand" {
     }
 }
 
+test "benchmark accepts tuned-parity baseline" {
+    match parse_args(args(["benchmark", "--baseline", "tuned-parity", "--dry-run"]))?.command {
+        .Benchmark { args } => assert args.baseline == "tuned-parity",
+        _ => assert false,
+    }
+}
+
 test "global options work before and after command" {
     let p = parse_args(args(["--home", "/tmp/h1", "doctor"]))?
     assert p.global.home is .Some("/tmp/h1")

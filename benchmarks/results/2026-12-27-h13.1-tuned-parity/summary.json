@@ -1,0 +1,267 @@
+{
+  "artifact": "apk",
+  "baseline": "tuned-parity",
+  "cache_mode": "warm",
+  "conditions": {
+    "B0": {
+      "artifact_correct_rate": 1.0,
+      "condition_name": "default-gradle",
+      "cpu_seconds_observed": {
+        "count": 5,
+        "max": 193.11,
+        "median": 130.13,
+        "min": 97.0
+      },
+      "failed_runs": 0,
+      "failure_rate": 0.0,
+      "makespan_ms": {
+        "count": 5,
+        "max": 64008.131,
+        "median": 42729.503,
+        "min": 30471.782
+      },
+      "median_makespan_ms": 42729.503,
+      "peak_managed_memory_bytes": {
+        "count": 5,
+        "max": 1205256192,
+        "median": 1102544896,
+        "min": 1063862272
+      },
+      "pressure_warning_duration_ms": {
+        "count": 5,
+        "max": 43800.0,
+        "median": 31700.0,
+        "min": 14100.0
+      },
+      "queue_time_ms": {
+        "count": 5,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0
+      },
+      "responsiveness_p95_ms": {
+        "count": 5,
+        "max": 6.25,
+        "median": 5.323,
+        "min": 5.05
+      },
+      "runs": 5,
+      "swap_delta_bytes": {
+        "count": 5,
+        "max": 0,
+        "median": 0,
+        "min": -8388608
+      }
+    },
+    "B1": {
+      "artifact_correct_rate": 1.0,
+      "condition_name": "tuned-concurrent",
+      "cpu_seconds_observed": {
+        "count": 5,
+        "max": 125.18,
+        "median": 97.84,
+        "min": 89.93
+      },
+      "failed_runs": 0,
+      "failure_rate": 0.0,
+      "makespan_ms": {
+        "count": 5,
+        "max": 33715.346,
+        "median": 23238.026,
+        "min": 20067.369
+      },
+      "median_makespan_ms": 23238.026,
+      "peak_managed_memory_bytes": {
+        "count": 5,
+        "max": 1253490688,
+        "median": 1090355200,
+        "min": 1067728896
+      },
+      "pressure_warning_duration_ms": {
+        "count": 5,
+        "max": 18800.0,
+        "median": 15000.0,
+        "min": 13800.0
+      },
+      "queue_time_ms": {
+        "count": 5,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0
+      },
+      "responsiveness_p95_ms": {
+        "count": 5,
+        "max": 12.525,
+        "median": 6.58,
+        "min": 6.063
+      },
+      "runs": 5,
+      "swap_delta_bytes": {
+        "count": 5,
+        "max": 0,
+        "median": 0,
+        "min": -16777216
+      }
+    },
+    "B2": {
+      "artifact_correct_rate": 1.0,
+      "condition_name": "tuned-sequential",
+      "cpu_seconds_observed": {
+        "count": 5,
+        "max": 101.49,
+        "median": 94.24,
+        "min": 85.54
+      },
+      "failed_runs": 0,
+      "failure_rate": 0.0,
+      "makespan_ms": {
+        "count": 5,
+        "max": 35559.518,
+        "median": 33474.051,
+        "min": 29073.186
+      },
+      "median_makespan_ms": 33474.051,
+      "peak_managed_memory_bytes": {
+        "count": 5,
+        "max": 807354368,
+        "median": 778092544,
+        "min": 656703488
+      },
+      "pressure_warning_duration_ms": {
+        "count": 5,
+        "max": 25500.0,
+        "median": 24300.0,
+        "min": 0.0
+      },
+      "queue_time_ms": {
+        "count": 5,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0
+      },
+      "responsiveness_p95_ms": {
+        "count": 5,
+        "max": 5.468,
+        "median": 5.094,
+        "min": 5.071
+      },
+      "runs": 5,
+      "swap_delta_bytes": {
+        "count": 5,
+        "max": 0,
+        "median": 0,
+        "min": 0
+      }
+    },
+    "B3P": {
+      "artifact_correct_rate": 1.0,
+      "condition_name": "rust-only-tuned",
+      "cpu_seconds_observed": {
+        "count": 5,
+        "max": 113.09,
+        "median": 102.78,
+        "min": 65.08
+      },
+      "failed_runs": 0,
+      "failure_rate": 0.0,
+      "makespan_ms": {
+        "count": 5,
+        "max": 37158.338,
+        "median": 24300.34,
+        "min": 17742.712
+      },
+      "median_makespan_ms": 24300.34,
+      "peak_managed_memory_bytes": {
+        "count": 5,
+        "max": 1142194176,
+        "median": 1113309184,
+        "min": 696762368
+      },
+      "pressure_warning_duration_ms": {
+        "count": 5,
+        "max": 18600.0,
+        "median": 15900.0,
+        "min": 300.0
+      },
+      "queue_time_ms": {
+        "count": 5,
+        "max": 13295.0,
+        "median": 12.0,
+        "min": 10.0
+      },
+      "responsiveness_p95_ms": {
+        "count": 5,
+        "max": 10.29,
+        "median": 5.628,
+        "min": 5.065
+      },
+      "runs": 5,
+      "swap_delta_bytes": {
+        "count": 5,
+        "max": 209253827,
+        "median": -8388608,
+        "min": -8388608
+      }
+    },
+    "B4P": {
+      "artifact_correct_rate": 1.0,
+      "condition_name": "blood-rust-tuned",
+      "cpu_seconds_observed": {
+        "count": 5,
+        "max": 115.89,
+        "median": 95.56,
+        "min": 52.0
+      },
+      "failed_runs": 0,
+      "failure_rate": 0.0,
+      "makespan_ms": {
+        "count": 5,
+        "max": 29951.135,
+        "median": 20860.951,
+        "min": 18094.296
+      },
+      "median_makespan_ms": 20860.951,
+      "peak_managed_memory_bytes": {
+        "count": 5,
+        "max": 1209810944,
+        "median": 1138868224,
+        "min": 767344640
+      },
+      "pressure_warning_duration_ms": {
+        "count": 5,
+        "max": 18400.0,
+        "median": 7700.0,
+        "min": 0.0
+      },
+      "queue_time_ms": {
+        "count": 5,
+        "max": 8619.0,
+        "median": 10.0,
+        "min": 9.0
+      },
+      "responsiveness_p95_ms": {
+        "count": 5,
+        "max": 7.797,
+        "median": 5.864,
+        "min": 5.046
+      },
+      "runs": 5,
+      "swap_delta_bytes": {
+        "count": 5,
+        "max": 0,
+        "median": 0,
+        "min": -16903045
+      }
+    }
+  },
+  "created_at": "2026-12-27T05:05:56+00:00",
+  "environment_file": "environment.json",
+  "failed_samples": 0,
+  "raw_file": "benchmarks/results/2026-12-27-h13.1-tuned-parity/raw.jsonl",
+  "repetitions": 5,
+  "seed": 20261227,
+  "success": true,
+  "tool": "hope-benchmark",
+  "version": 1,
+  "workload": "two-warm-rn"
+}

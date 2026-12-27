@@ -245,7 +245,7 @@ set -e
 [ "$RC" -eq 0 ] || fail "Kotlin real APK build exit $RC: $(cat "$TMP/kt-apk.err")"
 KT_APK="$(verify_json_success "$TMP/kt-apk.json" "$TMP/kt-apk.json" "$TMP/kt-apk.err" "kotlin" "apksigner" "app/build/outputs/apk/release/app-release.apk")"
 [ "$(jq -r '.session.spec.task' "$TMP/kt-apk.json")" = "assembleRelease" ] || fail "Kotlin APK task unexpected"
-jq -e '[.events[] | select(.type == "artifact.verification")][-1].payload.artifacts[0].metadata.application_id == "com.hope.realkotlin" and (.metadata.signer_sha256 | length) >= 1' "$TMP/kt-apk.json" >/dev/null \
+jq -e '([.events[] | select(.type == "artifact.verification")][-1].payload.artifacts[0].metadata | .application_id == "com.hope.realkotlin" and (.signer_sha256 | length) >= 1)' "$TMP/kt-apk.json" >/dev/null \
     || fail "Kotlin APK metadata missing/wrong: $(jq -c '[.events[] | select(.type == "artifact.verification")][-1]' "$TMP/kt-apk.json")"
 unzip -l "$KT_APK" > "$TMP/kt-apk-list.txt" 2>/dev/null || fail "cannot list Kotlin APK"
 grep -q 'classes.dex' "$TMP/kt-apk-list.txt" || fail "APK missing classes.dex"

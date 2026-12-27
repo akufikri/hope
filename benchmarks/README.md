@@ -9,18 +9,18 @@ Gradle fixture; it never uses fake toolchains and never deletes user caches.
 # Plan only (no SDK/Gradle needed):
 ./core/blood/cli/hope benchmark --dry-run --baseline optimized-gradle
 
-# Full B0-B4 run, 5 repetitions, two RN/Expo-style fixture projects:
-./core/blood/cli/hope benchmark --baseline optimized-gradle \
+# Full H13.1 tuned-parity run, 5 repetitions, two RN/Expo-style fixture projects:
+./core/blood/cli/hope benchmark --baseline tuned-parity \
   --workload two-warm-rn --repetitions 5 \
-  --out benchmarks/results/2026-12-27-m1
+  --out benchmarks/results/2026-12-27-h13.1-tuned-parity
 ```
 
 Direct harness invocation accepts explicit toolchain paths and `--skip-build`:
 
 ```sh
-python3 benchmarks/harness.py --baseline optimized-gradle \
+python3 benchmarks/harness.py --baseline tuned-parity \
   --workload two-warm-rn --repetitions 5 --cache-mode warm \
-  --artifact apk --out benchmarks/results/local \
+  --artifact apk --out benchmarks/results/2026-12-27-h13.1-tuned-parity \
   --android-sdk "$HOME/android-sdk" --jdk-home "$JAVA_HOME" --skip-build
 ```
 
@@ -34,8 +34,10 @@ dry-run are covered by `tests/e2e_benchmark.sh`.
 | B0 | default-gradle | direct `gradlew :app:assembleRelease`, default options, projects sequential |
 | B1 | tuned-concurrent | tuned Gradle (`--parallel --max-workers=2 --build-cache`, JVM `-Xmx768m`), projects concurrent |
 | B2 | tuned-sequential | same tuned Gradle options, projects sequential |
-| B3 | rust-only | Hope coordinator without policy worker (Rust fallback), concurrent CLI submissions |
-| B4 | blood-rust | Hope coordinator with real Blood policy worker, concurrent CLI submissions |
+| B3 | rust-only | Legacy Hope coordinator with policy worker disabled and `--gradle-tuning off` |
+| B4 | blood-rust | Legacy Hope coordinator with Blood policy worker and `--gradle-tuning off` |
+| B3P | rust-only-tuned | H13.1 parity: Rust fallback + tuned Gradle + warmed resource profile + concurrent submissions |
+| B4P | blood-rust-tuned | H13.1 parity: Blood policy + tuned Gradle + warmed resource profile + concurrent submissions |
 
 All Gradle invocations include `--no-daemon` so build JVMs are attributable to
 the sample and no Gradle daemon outlives a run. This is a deliberate accounting
@@ -47,7 +49,13 @@ is 768 MiB, not a hard total RSS limit.
 - `single-warm-rn`: one copy of `fixtures/real-toolchain/rn-expo-app`.
 - `two-warm-rn`: two isolated copies (M1 concurrency/pressure workload).
 - `warm`: uses the existing `GRADLE_USER_HOME` (or `~/.gradle`) and runs one
-  unmeasured warm-up build; each sample gets fresh workspace/build outputs.
+  unmeasured tuned warm-up build with `--build-cache`, so B1/B2/B3P/B4P start
+  from the same warm build-cache state; each sample gets fresh workspace/build
+  outputs. B3P/B4P also run one unmeasured profile warm-up per sample on a
+  separate copy so measured sessions use the learned resource estimate.
+- Hope admission in the harness uses a 3072 MiB cap and 128 MiB safety reserve;
+  B3/B4 legacy conditions remain available for historical comparison. Direct
+  B1 samples aggregate all concurrent process trees in one Sampler.
 - `cold`: each sample gets a fresh `GRADLE_USER_HOME`; dependencies/wrapper must
   be available from network or an external cache. Never deletes user caches.
 - `--artifact apk|aab` selects `assembleRelease` or `bundleRelease` and the

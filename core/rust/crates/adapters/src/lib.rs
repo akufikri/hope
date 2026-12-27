@@ -1228,6 +1228,86 @@ pub fn resolve_toolchain(
 
 // ---- build planning ----
 
+/// Effective Gradle launch policy applied without mutating project files.
+/// `tuned` matches the H13 optimized-Gradle parity profile: parallel task
+/// execution with bounded workers, Gradle build-cache, and a bounded JVM heap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GradleTuning {
+    pub enabled: bool,
+    pub parallel: bool,
+    pub build_cache: bool,
+    pub max_workers: u32,
+    pub jvm_xmx_mib: u64,
+}
+
+impl Default for GradleTuning {
+    fn default() -> Self {
+        GradleTuning {
+            enabled: true,
+            parallel: true,
+            build_cache: true,
+            max_workers: 2,
+            jvm_xmx_mib: 768,
+        }
+    }
+}
+
+impl GradleTuning {
+    pub fn key(&self) -> String {
+        if !self.enabled {
+            "off".to_string()
+        } else {
+            format!(
+                "tuned:p{}:bc{}:w{}:xmx{}",
+                u8::from(self.parallel),
+                u8::from(self.build_cache),
+                self.max_workers,
+                self.jvm_xmx_mib
+            )
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        if self.max_workers == 0 || self.max_workers > 64 {
+            return Err(AdapterError::UnsupportedVariant(
+                "gradle max-workers must be 1..=64".to_string(),
+            ));
+        }
+        if self.jvm_xmx_mib < 256 || self.jvm_xmx_mib > 8192 {
+            return Err(AdapterError::UnsupportedVariant(
+                "gradle jvm-xmx-mb must be 256..=8192".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Applies the tuned invocation policy to a Gradle-backed plan (RN/Expo or
+/// Kotlin Android). Flutter plans and non-enabled policies are untouched.
+/// Returns true when launch flags were applied.
+pub fn apply_gradle_tuning(plan: &mut BuildPlan, tuning: &GradleTuning) -> bool {
+    if !tuning.enabled || !matches!(plan.adapter.as_str(), "rn-expo" | "kotlin") {
+        return false;
+    }
+    if let Some(existing) = &plan.gradle_tuning {
+        return existing == tuning;
+    }
+    if tuning.build_cache && !plan.args.iter().any(|a| a == "--build-cache" || a == "--no-build-cache") {
+        plan.args.push("--build-cache".to_string());
+    }
+    if tuning.parallel && !plan.args.iter().any(|a| a == "--parallel" || a == "--no-parallel") {
+        plan.args.push("--parallel".to_string());
+    }
+    if !plan.args.iter().any(|a| a.starts_with("--max-workers")) {
+        plan.args.push(format!("--max-workers={}", tuning.max_workers));
+    }
+    // A finite JVM heap avoids unbounded daemon/worker growth and matches the
+    // optimized-Gradle baseline; no project file is modified.
+    plan.gradle_tuning = Some(tuning.clone());
+    plan.fingerprint = format!("{}:gradle:{}", plan.fingerprint, tuning.key());
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanRequest {
     /// "apk" or "aab".
@@ -1260,6 +1340,10 @@ pub struct BuildPlan {
     pub output_dir: PathBuf,
     pub expected_extension: String,
     pub abis: Vec<String>,
+    /// Effective Gradle tuning attached by `apply_gradle_tuning`; the
+    /// fingerprint also carries the tuning key for cache/profile invalidation.
+    #[serde(default)]
+    pub gradle_tuning: Option<GradleTuning>,
 }
 
 impl BuildPlan {
@@ -1279,7 +1363,39 @@ impl BuildPlan {
         if let Some(java_home) = &self.toolchain.java_home {
             env.push(("JAVA_HOME".to_string(), java_home.display().to_string()));
         }
+        if let Some(tuning) = &self.gradle_tuning {
+            if tuning.enabled {
+                env.push((
+                    "GRADLE_OPTS".to_string(),
+                    format!(
+                        "-Xmx{}m -Dorg.gradle.workers.max={}",
+                        tuning.jvm_xmx_mib, tuning.max_workers
+                    ),
+                ));
+            }
+        }
         env
+    }
+
+    /// Resource-profile identity shared across applications/build copies for
+    /// the same framework/task/output shape and tuning policy. Unlike
+    /// `fingerprint`, it intentionally excludes application_id and flavor so
+    /// learned demand applies to the next project.
+    pub fn resource_profile_key(&self) -> String {
+        let tuning = self
+            .gradle_tuning
+            .as_ref()
+            .map(GradleTuning::key)
+            .unwrap_or_else(|| "off".to_string());
+        format!(
+            "profile:{}:{}:{}:{}:{}:{}",
+            self.adapter,
+            self.adapter_version,
+            self.framework,
+            self.task,
+            self.artifact,
+            tuning
+        )
     }
 }
 
@@ -1445,6 +1561,7 @@ fn plan_gradle_build(
         output_dir,
         expected_extension: artifact,
         abis: project.abis.clone(),
+        gradle_tuning: None,
     })
 }
 
@@ -1533,6 +1650,7 @@ fn plan_flutter_build(
         output_dir,
         expected_extension: artifact,
         abis: project.abis.clone(),
+        gradle_tuning: None,
     })
 }
 

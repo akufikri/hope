@@ -575,8 +575,8 @@ fn parse_benchmark(args: Vec<str>, start: u64) -> BenchmarkArgs fails { CliError
                 v
             }
             let v: str = std.text.lower(raw)
-            if v != "optimized-gradle" && v != "all" && v != "default-gradle" && v != "tuned-concurrent" && v != "tuned-sequential" && v != "rust-only" && v != "blood-rust" {
-                fail usage("--baseline must be optimized-gradle, all, default-gradle, tuned-concurrent, tuned-sequential, rust-only or blood-rust")
+            if v != "optimized-gradle" && v != "tuned-parity" && v != "all" && v != "default-gradle" && v != "tuned-concurrent" && v != "tuned-sequential" && v != "rust-only" && v != "blood-rust" {
+                fail usage("--baseline must be optimized-gradle, tuned-parity, all, default-gradle, tuned-concurrent, tuned-sequential, rust-only or blood-rust")
             }
             baseline = v
             if arg == "--baseline" { continue }
