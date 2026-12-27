@@ -88,7 +88,7 @@ if [ "$SKIP_BUILD" != 1 ]; then
     "$ROOT/scripts/fetch-opentui.sh"
 
     echo "==> Building Rust binaries ($PROFILE)"
-    cargo build --manifest-path "$ROOT/core/rust/Cargo.toml" --profile "$PROFILE" --offline \
+    cargo build --manifest-path "$ROOT/core/rust/Cargo.toml" --profile "$PROFILE" \
         -p hope-top -p hope-coordinator
 
     echo "==> Building Blood CLI and policy worker"
