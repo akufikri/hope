@@ -90,6 +90,9 @@ fixture/protocol. Gradle wrapper generation uses the installed Gradle binary.
   trees. PIDs are deduplicated within each snapshot. Detached or reparented
   processes, PID reuse, missed short-lived processes, and shared-page double
   counting remain unresolved, so this is not yet a release-gate metric.
+- **Probe RSS**: `peak_probe_rss_bytes` is the sampled peak of the probe and
+  observed descendants. It is included in candidate attributable RSS in every
+  condition; subtracting independent peaks does not yield a simultaneous peak.
 - **Hope startup tree RSS**: `hope_startup_tree_rss_bytes` is one `ps` snapshot
   of the coordinator and its descendants after the readiness check, before
   profile warm-up. It is not a sustained idle measurement and does not prove
