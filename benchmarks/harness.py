@@ -48,12 +48,21 @@ CONDITIONS = {
     "B0": {"name": "default-gradle", "kind": "gradle", "tuned": False, "concurrent": False},
     "B1": {"name": "tuned-concurrent", "kind": "gradle", "tuned": True, "concurrent": True},
     "B2": {"name": "tuned-sequential", "kind": "gradle", "tuned": True, "concurrent": False},
-    "B3": {"name": "rust-only", "kind": "hope", "fallback": True, "concurrent": True},
-    "B4": {"name": "blood-rust", "kind": "hope", "fallback": False, "concurrent": True},
+    "B3": {"name": "rust-only", "kind": "hope", "fallback": True, "concurrent": True,
+           "gradle_tuning": "off", "profile_warm": False},
+    "B4": {"name": "blood-rust", "kind": "hope", "fallback": False, "concurrent": True,
+           "gradle_tuning": "off", "profile_warm": False},
+    # H13.1 static parity: same tuned Gradle flags/cache and a warmed resource
+    # profile as B1, so only orchestration differences remain.
+    "B3P": {"name": "rust-only-tuned", "kind": "hope", "fallback": True, "concurrent": True,
+            "gradle_tuning": "tuned", "profile_warm": True},
+    "B4P": {"name": "blood-rust-tuned", "kind": "hope", "fallback": False, "concurrent": True,
+            "gradle_tuning": "tuned", "profile_warm": True},
 }
 BASELINES = {
     "optimized-gradle": ["B0", "B1", "B2", "B3", "B4"],
-    "all": ["B0", "B1", "B2", "B3", "B4"],
+    "tuned-parity": ["B0", "B1", "B2", "B3P", "B4P"],
+    "all": ["B0", "B1", "B2", "B3", "B3P", "B4", "B4P"],
     "default-gradle": ["B0"],
     "tuned-concurrent": ["B1"],
     "tuned-sequential": ["B2"],
@@ -209,12 +218,15 @@ def descendants(snapshot, root_pid):
 class Sampler(threading.Thread):
     """Polls build process-tree RSS/CPU and system pressure while a sample runs."""
 
-    def __init__(self, root_pid, baseline_pids, pgid=None, include_root=True):
+    def __init__(self, root_pid, baseline_pids, pgid=None, include_root=True, roots=None):
         super().__init__(daemon=True)
         self.root_pid = root_pid
         self.baseline_pids = set(baseline_pids)
         self.pgid = pgid
         self.include_root = include_root
+        # When multiple independent process trees run concurrently (e.g. two
+        # direct Gradle projects), sample all roots into one aggregate RSS/CPU.
+        self.roots = list(roots) if roots is not None else None
         self.stop_event = threading.Event()
         self.peak_rss_bytes = 0
         self.peak_pids = 0
@@ -228,14 +240,25 @@ class Sampler(threading.Thread):
     def run(self):
         while not self.stop_event.is_set():
             snap = ps_snapshot()
-            monitored = descendants(snap, self.root_pid) if self.root_pid else set()
-            if self.pgid is not None:
-                monitored.update(e["pid"] for e in snap if e["pgid"] == self.pgid)
-            if self.include_root and self.root_pid in {e["pid"] for e in snap}:
-                monitored.add(self.root_pid)
+            snap_pids = {e["pid"] for e in snap}
+            monitored = set()
+            if self.roots is not None:
+                for root_pid, pgid, include_root in self.roots:
+                    if root_pid:
+                        monitored.update(descendants(snap, root_pid))
+                    if pgid is not None:
+                        monitored.update(e["pid"] for e in snap if e["pgid"] == pgid)
+                    if include_root and root_pid in snap_pids:
+                        monitored.add(root_pid)
+            else:
+                monitored = descendants(snap, self.root_pid) if self.root_pid else set()
+                if self.pgid is not None:
+                    monitored.update(e["pid"] for e in snap if e["pgid"] == self.pgid)
+                if self.include_root and self.root_pid in snap_pids:
+                    monitored.add(self.root_pid)
+                if not self.include_root:
+                    monitored.discard(self.root_pid)
             monitored.difference_update(self.baseline_pids)
-            if not self.include_root:
-                monitored.discard(self.root_pid)
             rss = sum(e["rss"] for e in snap if e["pid"] in monitored)
             if rss > self.peak_rss_bytes:
                 self.peak_rss_bytes = rss
@@ -479,7 +502,7 @@ def prepare_template(tc, out_dir, args):
 
 
 def copy_project(template, sample_dir, index):
-    dest = sample_dir / ("ws-%d" % index)
+    dest = sample_dir / ("ws-%s" % index)
     shutil.copytree(template, dest, ignore=shutil.ignore_patterns(".gradle", "build", "android/app/build"))
     return dest
 
@@ -560,7 +583,9 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, start_new_session=True)
                 procs.append((proc, cmd))
-            sampler = Sampler(procs[0][0].pid, set(), pgid=procs[0][0].pid, include_root=True)
+            roots = [(proc.pid, proc.pid, True) for proc, _cmd in procs]
+            sampler = Sampler(procs[0][0].pid, set(), pgid=procs[0][0].pid,
+                              include_root=True, roots=roots)
             sampler.start()
             samplers.append(sampler)
             for proc, _cmd in procs:
@@ -690,19 +715,25 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
     cmd = [
         str(bins["coord"]), "--home", str(home), "--socket", str(socket_path),
         "--telemetry-interval-ms", "0", "--idle-grace-ms", "60000",
-        "--memory-cap-mb", "2048", "--safety-reserve-mb", "128", "--disk-reserve-mb", "256",
+        "--memory-cap-mb", "3072", "--safety-reserve-mb", "128", "--disk-reserve-mb", "256",
         "--partial-frame-timeout-ms", "1000", "--write-timeout-ms", "2000",
         "--cancel-grace-ms", "1000", "--cancel-kill-wait-ms", "3000",
         "--android-sdk", tc["sdk"], "--jdk-home", tc["jdk"],
         "--apksigner", str(Path(tc["sdk"]) / "build-tools/36.0.0/apksigner"),
         "--jarsigner", str(Path(tc["jdk"]) / "bin/jarsigner"),
     ]
+    cmd += ["--gradle-tuning", cfg.get("gradle_tuning", "tuned"),
+            "--gradle-max-workers", "2"]
     if cfg["fallback"]:
         pass
     else:
         cmd += ["--policy-worker", str(bins["policy"]), "--policy-timeout-ms", "5000"]
+    coord_env = os.environ.copy()
+    coord_env.pop("GRADLE_OPTS", None)
+    coord_env.pop("HOPE_GRADLE_OPTS", None)
     with open(log_path, "w") as log_file:
-        coord = subprocess.Popen(cmd, cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT)
+        coord = subprocess.Popen(cmd, cwd=str(ROOT), env=coord_env,
+                                 stdout=log_file, stderr=subprocess.STDOUT)
     try:
         wait_hello(tc, bins, socket_path, not cfg["fallback"])
         baseline_snapshot = ps_snapshot()
@@ -716,6 +747,23 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         else:
             gradle_home = sample_dir / "cold-gradle-home"
             env["GRADLE_USER_HOME"] = str(gradle_home)
+        if cfg.get("profile_warm"):
+            # Unmeasured warm-up on a separate copy records a resource profile
+            # for the same framework/task/tuning key, so measured sessions are
+            # admitted concurrently instead of taking the unknown-demand path.
+            warm_ws = copy_project(template, sample_dir, "profile-warm")
+            warm_cmd = [
+                str(bins["blood_cli"]), "--home", str(home), "--socket", str(socket_path), "build",
+                "--apk" if args.artifact == "apk" else "--aab",
+                "--workspace", str(warm_ws),
+            ]
+            warm_proc = subprocess.run(warm_cmd, cwd=str(ROOT), env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       timeout=300)
+            shutil.rmtree(warm_ws, ignore_errors=True)
+            if warm_proc.returncode != 0:
+                raise BenchError(4, "profile warm-up failed (%s): %s" % (
+                    warm_proc.returncode, (warm_proc.stderr or warm_proc.stdout)[-500:]))
         started = time.perf_counter()
         sampler = Sampler(coord.pid, baseline_pids, include_root=False)
         sampler.start()
@@ -887,6 +935,12 @@ def main(argv=None):
         "cache_mode": args.cache_mode,
         "artifact": args.artifact,
         "pinned_fixture": "fixtures/real-toolchain/rn-expo-app@HEAD",
+        "harness_version": 2,
+        "gradle_tuned_args": ["--parallel", "--max-workers=2", "--build-cache"],
+        "gradle_tuned_env": {"GRADLE_OPTS": "-Xmx768m -Dorg.gradle.workers.max=2"},
+        "hope_admission_memory_cap_mb": 3072,
+        "hope_profile_warmup": "B3P/B4P run one unmeasured tuned build per sample on a separate copy to learn the resource profile before timed sessions",
+        "condition_config": CONDITIONS,
         "agp": "8.12.0",
         "kotlin_gradle_plugin": "2.2.21",
         "gradle_wrapper": "8.14",
@@ -905,8 +959,9 @@ def main(argv=None):
     if args.cache_mode == "warm":
         warm_ws = copy_project(template, work_root, 0)
         warm_cmd = [str(warm_ws / "android/gradlew"), ":app:assembleRelease" if args.artifact == "apk" else ":app:bundleRelease",
-                    "--console=plain", "--no-daemon"]
+                    "--console=plain", "--no-daemon", "--parallel", "--max-workers=2", "--build-cache"]
         env = gradle_env(tc, None)
+        env["GRADLE_OPTS"] = "-Xmx768m -Dorg.gradle.workers.max=2"
         warm = run_cmd(warm_cmd, cwd=str(warm_ws / "android"), env=env, timeout=300)
         if not warm or warm.returncode != 0:
             detail = (warm.stderr or warm.stdout)[-1200:] if warm else "gradle unavailable"
@@ -935,6 +990,7 @@ def main(argv=None):
                     "errors": [type(exc).__name__ + ": " + str(exc)],
                 }
             sample["sample_id"] = "%s-%s-r%d-%03d" % (cond, args.workload, rep, order_idx)
+            sample["condition_config"] = CONDITIONS[cond]
             sample["repeat"] = rep
             sample["order_index"] = order_idx
             sample["seed"] = args.seed

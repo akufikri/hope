@@ -24,6 +24,10 @@ printf '%s' "$PLAN" | jq -e '([.order[] | .condition] | length) == 10' >/dev/nul
 printf '%s' "$PLAN" | jq -e '.conditions[3].id == "B3" and .conditions[4].kind == "hope"' >/dev/null
 pass "hope benchmark --dry-run prints machine JSON plan with B0-B4 and repetitions"
 
+PARITY="$("$BLOOD_CLI" benchmark --dry-run --baseline tuned-parity --workload two-warm-rn --repetitions 1 --seed 5)"
+printf '%s' "$PARITY" | jq -e '.dry_run == true and ([.conditions[].id] | join(",")) == "B0,B1,B2,B3P,B4P" and .conditions_detail.B3P.gradle_tuning == "tuned" and .conditions_detail.B3P.profile_warm == true and .conditions_detail.B4P.kind == "hope"' >/dev/null
+pass "hope benchmark --dry-run supports tuned-parity B3P/B4P with profile warm-up"
+
 set +e
 "$BLOOD_CLI" benchmark --baseline bogus >"$TMP/bad.out" 2>"$TMP/bad.err"; RC=$?
 set -e

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use hope_adapters::{detect_rn_expo, plan_build, resolve_toolchain, PlanRequest, ToolchainOverrides};
+use hope_adapters::{apply_gradle_tuning, detect_rn_expo, plan_build, resolve_toolchain, GradleTuning, PlanRequest, ToolchainOverrides};
 use hope_coordinator::core::{CancelSettings, Core, CoreOptions};
 use hope_coordinator::engine::{Engine, EngineOptions};
 use hope_coordinator::{PolicyCandidate, PolicyEngine, RustFallbackPolicy};
@@ -108,6 +108,7 @@ impl Harness {
                 log_max_bytes: 64 * 1024,
                 log_secrets: vec!["supersecret-token-value".to_string()],
                 cache: None,
+                gradle_tuning: hope_adapters::GradleTuning::default(),
             },
         ));
         Harness {
@@ -303,7 +304,7 @@ fn fallback_engine_builds_verifies_apk_and_reports_success() {
     assert!(h.journal.active_reservations().unwrap().is_empty());
 
     // Profile recorded for future estimates.
-    let fingerprint = session.spec["profile_fingerprint"].as_str().unwrap();
+    let fingerprint = session.spec["resource_profile_key"].as_str().unwrap();
     let profile = h.journal.get_profile(fingerprint).unwrap().unwrap();
     assert_eq!(profile.sample_count, 1);
     assert!(profile.peak_estimate >= 16 * 1024 * 1024);
@@ -577,7 +578,7 @@ fn fallback_admits_queued_sessions_in_priority_order_using_known_profiles() {
     // can be admitted together (unknown demand would run alone).
     let project = detect_rn_expo(Path::new(&ws_high), None).unwrap();
     let toolchain = resolve_toolchain(Path::new(&ws_high), &overrides()).unwrap();
-    let plan = plan_build(
+    let mut plan = plan_build(
         &project,
         &PlanRequest {
             artifact: "apk".into(),
@@ -587,8 +588,9 @@ fn fallback_admits_queued_sessions_in_priority_order_using_known_profiles() {
         &toolchain,
     )
     .unwrap();
+    apply_gradle_tuning(&mut plan, &GradleTuning::default());
     h.journal
-        .upsert_profile(&plan.fingerprint, 100 * 1024 * 1024, 100)
+        .upsert_profile(&plan.resource_profile_key(), 100 * 1024 * 1024, 100)
         .unwrap();
 
     // Submit in reverse priority order BEFORE the engine starts.
@@ -969,14 +971,15 @@ fn critical_pressure_autocancels_only_opted_in_low_priority_after_grace() {
     // Seed a small known profile so all four slow builds can run concurrently.
     let project = detect_rn_expo(Path::new(&ws_high), None).unwrap();
     let toolchain = resolve_toolchain(Path::new(&ws_high), &overrides()).unwrap();
-    let plan = plan_build(
+    let mut plan = plan_build(
         &project,
         &PlanRequest { artifact: "apk".into(), variant: None, flavor: None },
         &toolchain,
     )
     .unwrap();
+    apply_gradle_tuning(&mut plan, &GradleTuning::default());
     h.journal
-        .upsert_profile(&plan.fingerprint, 100 * 1024 * 1024, 100)
+        .upsert_profile(&plan.resource_profile_key(), 100 * 1024 * 1024, 100)
         .unwrap();
     let mut options = EngineOptions::default();
     options.critical_autocancel_grace = Duration::from_millis(200);

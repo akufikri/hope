@@ -218,6 +218,7 @@ fn run() -> ExitCode {
             log_max_bytes: config.log_max_bytes,
             log_secrets: Vec::new(),
             cache: cache.clone(),
+            gradle_tuning: config.gradle_tuning.clone(),
         },
     ));
 

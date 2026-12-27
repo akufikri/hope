@@ -1083,3 +1083,67 @@ fn plans_and_executes_kotlin_fixture_and_flavors() {
     .unwrap_err();
     assert!(unknown.to_string().contains("unsupported flavor"), "{unknown}");
 }
+
+#[test]
+fn applies_tuned_gradle_policy_and_generalized_profile_key() {
+    use hope_adapters::{apply_gradle_tuning, GradleTuning};
+    let workspace = fixture("rn-expo-app");
+    let before = tree_snapshot(&workspace);
+    let project = detect_rn_expo(&workspace, None).unwrap();
+    let toolchain = resolve_toolchain(&workspace, &fixture_overrides()).unwrap();
+    let mut plan = plan_build(
+        &project,
+        &PlanRequest { artifact: "apk".into(), variant: None, flavor: None },
+        &toolchain,
+    )
+    .unwrap();
+    let base_fingerprint = plan.fingerprint.clone();
+    let tuning = GradleTuning::default();
+    assert!(apply_gradle_tuning(&mut plan, &tuning));
+    assert!(plan.args.contains(&"--build-cache".to_string()));
+    assert!(plan.args.contains(&"--parallel".to_string()));
+    assert!(plan.args.contains(&"--max-workers=2".to_string()));
+    let env = plan.environment();
+    assert!(env.iter().any(|(k, v)| k == "GRADLE_OPTS" && v == "-Xmx768m -Dorg.gradle.workers.max=2"));
+    assert_eq!(plan.fingerprint, format!("{base_fingerprint}:gradle:tuned:p1:bc1:w2:xmx768"));
+    let key = plan.resource_profile_key();
+    assert_eq!(key, "profile:rn-expo:1:expo:assembleRelease:apk:tuned:p1:bc1:w2:xmx768");
+    assert!(!key.contains("com.hope.realrn"));
+    // Idempotent application does not duplicate flags.
+    let args_before = plan.args.clone();
+    let fingerprint_before = plan.fingerprint.clone();
+    assert!(apply_gradle_tuning(&mut plan, &tuning));
+    assert_eq!(plan.args, args_before);
+    assert_eq!(plan.fingerprint, fingerprint_before);
+
+    // Disabled policy leaves a fresh plan untouched (no project mutation).
+    let mut off_plan = plan_build(
+        &project,
+        &PlanRequest { artifact: "apk".into(), variant: None, flavor: None },
+        &toolchain,
+    )
+    .unwrap();
+    let off_before = off_plan.args.clone();
+    let mut off = tuning.clone();
+    off.enabled = false;
+    assert!(!apply_gradle_tuning(&mut off_plan, &off));
+    assert_eq!(off_plan.args, off_before);
+    assert_eq!(off_plan.resource_profile_key(), "profile:rn-expo:1:expo:assembleRelease:apk:off");
+    assert_eq!(before, tree_snapshot(&workspace));
+}
+
+#[test]
+fn tuning_validation_rejects_out_of_range_workers_and_heap() {
+    use hope_adapters::GradleTuning;
+    let mut t = GradleTuning::default();
+    assert!(t.validate().is_ok());
+    t.max_workers = 0;
+    assert!(t.validate().is_err());
+    t.max_workers = 65;
+    assert!(t.validate().is_err());
+    t.max_workers = 2;
+    t.jvm_xmx_mib = 128;
+    assert!(t.validate().is_err());
+    t.jvm_xmx_mib = 9000;
+    assert!(t.validate().is_err());
+}

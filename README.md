@@ -26,6 +26,7 @@ is no mandatory cloud, telemetry, frontend, or HTTP backend.
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [CLI usage](#cli-usage)
+- [Gradle tuning and profiles](#gradle-tuning-and-profiles)
 - [Benchmark results](#benchmark-results)
 - [Repository layout](#repository-layout)
 - [Verification](#verification)
@@ -51,8 +52,9 @@ The design set lives in [`docs/`](docs/): [PRD](docs/PRD.md),
 [BENCHMARK-SPEC](docs/BENCHMARK-SPEC.md), [CLI-SPEC](docs/CLI-SPEC.md),
 [IPC-PROTOCOL](docs/IPC-PROTOCOL.md), [DATABASE-DESIGN](docs/DATABASE-DESIGN.md),
 [SECURITY](docs/SECURITY.md), [TESTING-STRATEGY](docs/TESTING-STRATEGY.md),
-[BLOOD-FEASIBILITY-RESULT](docs/BLOOD-FEASIBILITY-RESULT.md), and the
-[private-alpha onboarding/feedback kit](docs/PRIVATE-ALPHA.md). Targets
+[BLOOD-FEASIBILITY-RESULT](docs/BLOOD-FEASIBILITY-RESULT.md), the
+[private-alpha onboarding/feedback kit](docs/PRIVATE-ALPHA.md), and the
+[H13.1 performance hardening specification](docs/H13.1-PERFORMANCE-HARDENING.md). Targets
 and measurements marked proposed remain provisional until linked evidence is
 committed.
 
@@ -193,6 +195,7 @@ hope doctor
 hope build [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--mode eco|balanced|turbo] \
            [--priority low|normal|high|critical] [--workspace PATH] \
            [--auto-cancel-on-critical]
+hope benchmark --baseline tuned-parity ...   # H13.1 parity conditions B3P/B4P
 hope sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID
 hope report SESSION_ID [--format json|text]
 hope governor snapshot|status|pressure
@@ -307,7 +310,49 @@ Detection and planning for the TamuLIGS checkout are verified
 benchmark machine was cancelled after exceeding 15 minutes, so end-to-end
 completion for a real React Native/Expo app remains unverified.
 
+## Gradle tuning and profiles
+
+The coordinator default is `--gradle-tuning tuned` for Gradle-backed plans
+(RN/Expo and Kotlin; Flutter plans are unchanged). It appends
+`--parallel --max-workers=N --build-cache` and sets
+`GRADLE_OPTS=-Xmx768m -Dorg.gradle.workers.max=N` at launch without modifying
+project files. Configure with coordinator flags `--gradle-tuning tuned|off`,
+`--gradle-max-workers N` (1..=64, default 2), and `--gradle-jvm-xmx-mib MB`
+(256..=8192, default 768). The tuning key, effective args and plan environment
+are included in plan fingerprints and verified-artifact cache keys.
+
+Tuning never edits tracked project files; tuned flags remain on the
+supervised Gradle argv/env. Resource profiles are learned after successful
+builds and keyed by framework/task/artifact/tuning rather than application ID,
+so the next project with the same build shape can use the learned estimate;
+unknown demand remains run-alone until a profile exists. `--gradle-tuning off`
+restores the previous default Gradle invocation.
+
 ## Benchmark results
+
+### H13.1 tuned-parity run (2026-12-27)
+
+[`benchmarks/RESULTS-H13.1.md`](benchmarks/RESULTS-H13.1.md) publishes the
+follow-up run with Hope default tuned Gradle, warmed Gradle build-cache,
+generalized resource profiles and corrected concurrent RSS sampling. Conditions
+B0/B1/B2/B3P/B4P, 5 repetitions, seed `20261227`, 25/25 verified:
+
+| Condition | Makespan median | Peak managed RSS median | Responsiveness p95 | Verified |
+|---|---:|---:|---:|---:|
+| B0 default-gradle | 42.73 s | 1051.5 MiB | 5.323 ms | 5/5 |
+| B1 tuned-concurrent | 23.24 s | 1039.8 MiB | 6.580 ms | 5/5 |
+| B2 tuned-sequential | 33.47 s | 742.0 MiB | 5.094 ms | 5/5 |
+| B3P rust-only-tuned | 24.30 s | 1061.7 MiB | 5.628 ms | 5/5 |
+| B4P blood-rust-tuned | 20.86 s | 1086.1 MiB | 5.864 ms | 5/5 |
+
+Relative to B1, B3P makespan is +4.57% and B4P −10.23%; peak memory remains
+higher (+2.11% / +4.45%) and responsiveness reduction is 14.47% / 10.88%,
+so memory/responsiveness gates still fail and ranges overlap. Absolute values
+are AC-power/high-variance and not directly comparable to the H13 battery run
+below. The old config/serialization gap is removed, but no performance
+advantage is claimed; H14 remains blocked pending the gate/scope decision.
+
+### H13 historical run (2026-12-27)
 
 Measured 2026-12-27 on MacBookAir10,1 (Apple M1, 8 logical cores, 8 GiB RAM,
 macOS 27.2.1), Android SDK build-tools 36.0.0 / platform android-36, JDK
@@ -356,8 +401,8 @@ docs/               Tracked design documents (see Design docs)
 Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
 - `./scripts/fetch-opentui.sh && cd core/rust && cargo build && cargo test`:
-  168 Rust tests pass (includes OpenTUI `hope-top` unit + headless render tests).
-- `cd core/blood && blood check && blood test --engine native`: 44/44 Blood
+  171 Rust tests pass (includes OpenTUI `hope-top` unit + headless render tests).
+- `cd core/blood && blood check && blood test --engine native`: 45/45 Blood
   tests pass.
 - `./tests/e2e_core.sh`: 13 PASS (real coordinator binary over Unix socket IPC,
   fake Gradle/SDK/JDK fixtures, fake policy workers).

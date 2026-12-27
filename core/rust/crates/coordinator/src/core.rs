@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use hope_adapters::{
-    detect_project, plan_build, resolve_toolchain, AdapterError, PlanRequest, ToolchainOverrides,
+    apply_gradle_tuning, detect_project, plan_build, resolve_toolchain, AdapterError, GradleTuning,
+    PlanRequest, ToolchainOverrides,
 };
 use hope_artifact::{verify_path, VerificationConfig};
 use hope_cache::Cache;
@@ -89,6 +90,8 @@ pub struct CoreOptions {
     pub log_secrets: Vec<String>,
     /// Optional verified-artifact cache; `None` disables cache wiring.
     pub cache: Option<Arc<Cache>>,
+    /// Effective Gradle invocation policy (default tuned parity profile).
+    pub gradle_tuning: GradleTuning,
 }
 
 impl Default for CoreOptions {
@@ -104,6 +107,7 @@ impl Default for CoreOptions {
             log_max_bytes: DEFAULT_LOG_MAX_BYTES,
             log_secrets: Vec::new(),
             cache: None,
+            gradle_tuning: GradleTuning::default(),
         }
     }
 }
@@ -158,6 +162,7 @@ pub struct Core {
     verification_timeout: Duration,
     log_secrets: Vec<String>,
     cache: Option<Arc<Cache>>,
+    gradle_tuning: GradleTuning,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -331,6 +336,7 @@ impl Core {
             verification_timeout: options.verification_timeout,
             log_secrets,
             cache: options.cache,
+            gradle_tuning: options.gradle_tuning,
         }
     }
 
@@ -344,6 +350,10 @@ impl Core {
 
     pub fn cache(&self) -> Option<Arc<Cache>> {
         self.cache.clone()
+    }
+
+    pub fn gradle_tuning(&self) -> &GradleTuning {
+        &self.gradle_tuning
     }
 
     fn cache_report(&self) -> Value {
@@ -795,7 +805,7 @@ impl Core {
         let project = detect_project(&canonical, framework.as_deref()).map_err(adapter_err)?;
         let resolved_toolchain =
             resolve_toolchain(&canonical, &self.toolchain).map_err(adapter_err)?;
-        let plan = plan_build(
+        let mut plan = plan_build(
             &project,
             &PlanRequest {
                 artifact: artifact.clone(),
@@ -805,6 +815,7 @@ impl Core {
             &resolved_toolchain,
         )
         .map_err(adapter_err)?;
+        apply_gradle_tuning(&mut plan, &self.gradle_tuning);
 
         let mut spec = Map::new();
         spec.insert("workspace".into(), json!(workspace_id));
@@ -819,6 +830,10 @@ impl Core {
         spec.insert("adapter_version".into(), json!(plan.adapter_version));
         spec.insert("task".into(), json!(plan.task));
         spec.insert("profile_fingerprint".into(), json!(plan.fingerprint));
+        spec.insert("resource_profile_key".into(), json!(plan.resource_profile_key()));
+        if let Some(tuning) = &plan.gradle_tuning {
+            spec.insert("gradle_tuning".into(), serde_json::to_value(tuning).unwrap_or(Value::Null));
+        }
         if let Some(app_id) = &plan.application_id {
             spec.insert("application_id".into(), json!(app_id));
         }
@@ -899,7 +914,7 @@ impl Core {
         let project = detect_project(&canonical, framework.as_deref()).map_err(adapter_err)?;
         let resolved_toolchain =
             resolve_toolchain(&canonical, &self.toolchain).map_err(adapter_err)?;
-        let plan = plan_build(
+        let mut plan = plan_build(
             &project,
             &PlanRequest {
                 artifact: artifact.clone(),
@@ -909,6 +924,7 @@ impl Core {
             &resolved_toolchain,
         )
         .map_err(adapter_err)?;
+        apply_gradle_tuning(&mut plan, &self.gradle_tuning);
         Ok(json!({
             "kind": "plan",
             "project": {
