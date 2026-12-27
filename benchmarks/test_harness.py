@@ -3,6 +3,8 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("hope_harness", HERE / "harness.py")
@@ -51,6 +53,7 @@ class HarnessTest(unittest.TestCase):
     def test_summary_reports_medians_ranges_failures(self):
         rows = [
             {"condition": "B1", "condition_name": "tuned-concurrent", "makespan_ms": 100, "success": True,
+             "verified_end_to_end_ms": 150, "verification_phase_ms": 20,
              "artifact_ok": True, "peak_managed_memory_bytes": 10, "swap_delta_bytes": 0,
              "pressure_warning_duration_ms": 0, "responsiveness_p95_ms": 1, "cpu_seconds_observed": 2, "queue_time_ms": 0},
             {"condition": "B1", "condition_name": "tuned-concurrent", "makespan_ms": 300, "success": False,
@@ -65,11 +68,106 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(b1["makespan_ms"]["median"], 200)
         self.assertEqual(b1["makespan_ms"]["min"], 100)
         self.assertEqual(b1["makespan_ms"]["max"], 300)
+        self.assertEqual(b1["verified_end_to_end_ms"]["median"], 150)
+        self.assertEqual(b1["verification_phase_ms"]["count"], 1)
         self.assertEqual(b1["swap_delta_bytes"]["count"], 1)
+
+    def test_gradle_verified_timing_requires_successful_verification(self):
+        args = SimpleNamespace(workload="single-warm-rn", artifact="apk", cache_mode="warm")
+        toolchain = {"sdk": "/sdk", "jdk": "/jdk"}
+        for verified, missing_pressure, failed_snapshots in (
+            (True, 0, 0), (False, 0, 0), (True, 1, 0), (True, 0, 1)
+        ):
+            with self.subTest(verified=verified, missing_pressure=missing_pressure, failed_snapshots=failed_snapshots):
+                proc = MagicMock(pid=42, returncode=0)
+                proc.communicate.return_value = ("", "")
+                proc.poll.return_value = 0
+                sampler = MagicMock(
+                    peak_rss_bytes=4096, peak_attributable_rss_bytes=8192,
+                    peak_pids=1, pressure_warning_samples=0,
+                    pressure_warning_seconds=0.0, pressure_counts={"1": 2},
+                    max_cpu_by_pid={}, samples=2,
+                    pressure_missing_samples=missing_pressure, snapshot_failures=failed_snapshots,
+                )
+                sampler.is_alive.return_value = False
+                artifact = MagicMock()
+                artifact.is_file.return_value = True
+                with patch.object(harness, "copy_project", return_value=Path("/workspace")), \
+                     patch.object(harness, "artifact_path", return_value=artifact), \
+                     patch.object(harness, "verify_artifact", return_value=(verified, None if verified else "invalid")), \
+                     patch.object(harness, "start_probe", return_value=SimpleNamespace(pid=99)), \
+                     patch.object(harness, "stop_probe", return_value=(0.5, 1.0, 2.0, 10)), \
+                     patch.object(harness, "Sampler", return_value=sampler), \
+                     patch.object(harness.subprocess, "Popen", return_value=proc), \
+                     patch.object(harness, "read_swap_used_bytes", return_value=None), \
+                     patch.object(harness.time, "perf_counter", side_effect=[10.0, 12.0, 12.5, 13.0]):
+                    result = harness.run_gradle_sample(toolchain, "B0", Path("/sample"), Path("/template"), args, Path("/out"))
+                self.assertEqual(result["makespan_ms"], 2000.0)
+                self.assertEqual(result["verification_phase_ms"], 500.0)
+                self.assertEqual(result["verified_end_to_end_ms"], 3000.0 if verified else None)
+                self.assertEqual(result["process_snapshot_failures"], failed_snapshots)
+                self.assertEqual(result["peak_attributable_rss_bytes"], 8192)
+                self.assertEqual(result["responsiveness_p50_ms"], 0.5)
+                self.assertEqual(result["responsiveness_p95_ms"], 1.0)
+                self.assertEqual(result["responsiveness_p99_ms"], 2.0)
+                expected_pressure = None if missing_pressure or failed_snapshots else 0.0
+                self.assertEqual(result["pressure_warning_duration_ms"], expected_pressure)
 
     def test_artifact_paths(self):
         self.assertTrue(str(harness.artifact_path(Path("/w"), "apk")).endswith("app/build/outputs/apk/release/app-release.apk"))
         self.assertTrue(str(harness.artifact_path(Path("/w"), "aab")).endswith("app/build/outputs/bundle/release/app-release.aab"))
+
+    def test_startup_rss_includes_only_coordinator_tree(self):
+        snapshot = [
+            {"pid": 42, "ppid": 1, "rss": 4096},
+            {"pid": 43, "ppid": 42, "rss": 2048},
+            {"pid": 44, "ppid": 1, "rss": 8192},
+        ]
+        self.assertEqual(harness.process_tree_rss(snapshot, 42), 6144)
+        self.assertIsNone(harness.process_tree_rss(snapshot, 99))
+
+    def test_sampler_keeps_missing_process_measurement_unknown(self):
+        sampler = harness.Sampler(42, set())
+        with patch.object(harness, "ps_snapshot", return_value=None):
+            sampler.start()
+            sampler.stop()
+        self.assertIsNone(sampler.peak_rss_bytes)
+
+    def test_pressure_duration_uses_elapsed_time_not_nominal_interval(self):
+        sampler = harness.Sampler(42, set())
+        sampler.stop_event = MagicMock()
+        sampler.stop_event.is_set.side_effect = [False, False, True]
+        sampler.read_pressure = MagicMock(side_effect=[2, 1])
+        snapshot = [{"pid": 42, "ppid": 1, "pgid": 42, "rss": 4096, "cpu": 0.1}]
+        with patch.object(harness, "ps_snapshot", return_value=snapshot), \
+             patch.object(harness.time, "monotonic", side_effect=[10.0, 10.3]):
+            sampler.run()
+        self.assertAlmostEqual(sampler.pressure_warning_seconds, 0.3)
+
+    def test_sampler_reports_coordinator_tree_separately(self):
+        sampler = harness.Sampler(42, {43}, include_root=False)
+        snapshot = [
+            {"pid": 42, "ppid": 1, "pgid": 42, "rss": 4096, "cpu": 0.1},
+            {"pid": 43, "ppid": 42, "pgid": 42, "rss": 2048, "cpu": 0.1},
+            {"pid": 44, "ppid": 42, "pgid": 44, "rss": 8192, "cpu": 0.1},
+            {"pid": 45, "ppid": 1, "pgid": 45, "rss": 1024, "cpu": 0.1},
+        ]
+        sampler.add_auxiliary_root(43)
+        sampler.add_auxiliary_root(45)
+        with patch.object(harness, "ps_snapshot", return_value=snapshot):
+            sampler.start()
+            sampler.stop()
+        self.assertEqual(sampler.peak_rss_bytes, 8192)
+        self.assertEqual(sampler.peak_root_tree_rss_bytes, 14336)
+        self.assertEqual(sampler.peak_attributable_rss_bytes, 15360)
+
+    def test_sampler_records_observed_process_rss(self):
+        sampler = harness.Sampler(42, set())
+        snapshot = [{"pid": 42, "ppid": 1, "pgid": 42, "rss": 4096, "cpu": 0.1}]
+        with patch.object(harness, "ps_snapshot", return_value=snapshot):
+            sampler.start()
+            sampler.stop()
+        self.assertEqual(sampler.peak_rss_bytes, 4096)
 
 
 if __name__ == "__main__":
