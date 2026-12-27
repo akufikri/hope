@@ -26,6 +26,7 @@ is no mandatory cloud, telemetry, frontend, or HTTP backend.
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [CLI usage](#cli-usage)
+- [Benchmark results](#benchmark-results)
 - [Repository layout](#repository-layout)
 - [Verification](#verification)
 - [Current limits](#current-limits)
@@ -35,10 +36,13 @@ is no mandatory cloud, telemetry, frontend, or HTTP backend.
 
 ## Status
 
-Early research / pre-alpha implementation, verified against fixtures only. No
-production claim is made and no real Android SDK/Gradle smoke has been run yet.
-Design documents in `docs/` are local-only design material and are not tracked
-in git in this repository state.
+Pre-alpha local-first build orchestrator. The Blood CLI/policy worker, Rust
+coordinator, telemetry, governor/state, Android adapters, verified-artifact
+cache, OpenTUI dashboard, installer, and real Android SDK/Gradle smoke are
+implemented. H13 B0–B4 benchmark results are published below and in
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md), but the proposed scheduling
+gates failed; public release and H14 private alpha remain blocked pending a
+scope/pivot decision. Design documents in `docs/` are tracked.
 
 ## Design docs
 
@@ -159,7 +163,7 @@ Default home is `$HOPE_HOME` or `$HOME/.hope`; runtime files live under
 
 One command builds the Blood CLI, Rust coordinator/dashboard/client, fetches the
 pinned OpenTUI native library, installs command symlinks into `~/.local/bin`
-(`hope`, `hope-top`, `hope-coordinator`, `hope-client`, `hope-policy`), and
+(`hope`, `hope-top`, `hope-coordinator`, `hope-client`, `hope-policy`, `hope-admin`), and
 starts a persistent per-user coordinator service (launchd on macOS; systemd
 user unit on Linux):
 
@@ -186,7 +190,7 @@ hope analyze [--workspace PATH] [--framework NAME]
 hope plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] \
           [--framework NAME] [--workspace PATH] [--explain]
 hope doctor
-hope build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] \
+hope build [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--mode eco|balanced|turbo] \
            [--priority low|normal|high|critical] [--workspace PATH] \
            [--auto-cancel-on-critical]
 hope sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID
@@ -278,6 +282,58 @@ are never accepted as CLI arguments. Exit codes: 0 success, 2 usage/unsupported,
 3 environment/connect failure or unsupported project/toolchain, 4 build
 failure, 5 verification failure, 6 cancellation, 7 coordinator/protocol error.
 
+### Building an existing Expo project (TamuLIGS example)
+
+TamuLIGS (`TamuLIGS` checkout, Expo `~57`, RN `0.86.3`, generated `android/`
+with executable `android/gradlew`, application ID `com.coedev.eveamarket`) is
+accepted directly by the RN/Expo adapter:
+
+```sh
+hope analyze --workspace /path/to/TamuLIGS
+hope plan --workspace /path/to/TamuLIGS --apk --release
+hope build --workspace /path/to/TamuLIGS --apk --release
+```
+
+`hope plan` reports `adapter=rn-expo`, `framework=expo`, `task=assembleRelease`
+and `output_dir=android/app/build/outputs/apk/release`; `hope build` runs the
+project's existing Gradle wrapper and signs with the project's existing release
+configuration. For a standalone preview APK use `--apk --release`; `--debug` /
+`--variant debug` builds an `assembleDebug` APK that normally expects the
+Metro dev server and is not a standalone preview. Hope never runs `expo
+prebuild`, `npm install`, or installs SDKs; if a managed Expo project has no
+generated `android/` directory, run `npx expo prebuild` yourself first.
+Detection and planning for the TamuLIGS checkout are verified
+(`adapter=rn-expo`, `task=assembleRelease`); a full release build on the 8 GiB
+benchmark machine was cancelled after exceeding 15 minutes, so end-to-end
+completion for a real React Native/Expo app remains unverified.
+
+## Benchmark results
+
+Measured 2026-12-27 on MacBookAir10,1 (Apple M1, 8 logical cores, 8 GiB RAM,
+macOS 27.2.1), Android SDK build-tools 36.0.0 / platform android-36, JDK
+17.0.14 Zulu, Gradle 8.14, AGP 8.12.0, Kotlin 2.2.21 and Blood 0.0.23.
+Workload `two-warm-rn` (two isolated copies of `fixtures/real-toolchain/rn-expo-app`),
+warm cache, artifact APK, 5 repetitions per condition, seed `20261227`; all
+25/25 samples completed and passed official artifact verification. Full
+protocol, reproduction command and raw files: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
+and [`benchmarks/results/2026-12-27-apple-silicon/`](benchmarks/results/2026-12-27-apple-silicon/).
+
+| Condition | Makespan median (range) | Peak managed RSS median (range) | Responsiveness p95 median | Swap delta median | Verified |
+|---|---:|---:|---:|---:|---:|
+| B0 default-gradle | 29.14 s (27.69–30.60) | 1123.4 MiB (1088.2–1198.0) | 10.044 ms | 0.0 MiB | 5/5 |
+| B1 tuned-concurrent | 13.02 s (11.87–13.85) | 608.7 MiB (533.8–685.1) | 5.181 ms | 0.0 MiB | 5/5 |
+| B2 tuned-sequential | 17.76 s (17.71–20.58) | 763.5 MiB (712.4–769.1) | 10.042 ms | 0.0 MiB | 5/5 |
+| B3 rust-only | 30.99 s (28.40–35.05) | 1172.5 MiB (923.6–1213.4) | 5.059 ms | 0.0 MiB | 5/5 |
+| B4 blood-rust | 31.20 s (26.70–35.17) | 1125.6 MiB (1034.8–1219.3) | 5.054 ms | 0.0 MiB | 5/5 |
+
+Gate evaluation against B1 tuned-concurrent: **FAIL** on peak memory reduction,
+makespan regression (+138.1% B3, +139.7% B4), responsiveness reduction
+(~2.4%), and swap-growth reduction (baseline median zero, not demonstrated).
+Idle combined RSS and isolated IPC overhead were not captured. `disk_io_bytes`
+and `energy_joules` are `null` (not measured). Do not claim a performance
+advantage from this run; next step is a scope/pivot decision or Gradle tuning
+changes before rerunning B0–B4.
+
 ## Repository layout
 
 ```text
@@ -300,8 +356,8 @@ docs/               Tracked design documents (see Design docs)
 Observed on this checkout (macOS arm64, `blood 0.0.23`):
 
 - `./scripts/fetch-opentui.sh && cd core/rust && cargo build && cargo test`:
-  166 Rust tests pass (includes OpenTUI `hope-top` unit + headless render tests).
-- `cd core/blood && blood check && blood test --engine native`: 40/40 Blood
+  168 Rust tests pass (includes OpenTUI `hope-top` unit + headless render tests).
+- `cd core/blood && blood check && blood test --engine native`: 44/44 Blood
   tests pass.
 - `./tests/e2e_core.sh`: 13 PASS (real coordinator binary over Unix socket IPC,
   fake Gradle/SDK/JDK fixtures, fake policy workers).

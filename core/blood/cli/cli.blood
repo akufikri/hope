@@ -134,7 +134,7 @@ pub struct Parsed {
 }
 
 pub fn usage_text() -> str {
-    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  info\n  status\n  analyze [--workspace PATH] [--framework NAME]\n  plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--framework NAME] [--workspace PATH] [--explain]\n  doctor\n  build [--apk|--aab] [--variant V] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH] [--auto-cancel-on-critical]\n  sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot|status|pressure\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  scheduler status|queue|inspect ID|explain ID\n  logs [--session ID] [--tail N] [--follow]\n  toolchain list|detect|check [inspect NAME]\n  hardware info|capabilities|pressure\n  daemon start|stop|restart|status|inspect|ping\n  verify PATH\n  artifacts verify PATH\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top|tui|monitor [--refresh-ms N] [--once] [--no-color]\n  cache stats|clear\n"
+    "usage: hope [--home DIR] [--socket PATH] <command> [options]\n\ncommands:\n  info\n  status\n  analyze [--workspace PATH] [--framework NAME]\n  plan [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--framework NAME] [--workspace PATH] [--explain]\n  doctor\n  build [--apk|--aab] [--variant V|--debug|--release] [--flavor F] [--mode eco|balanced|turbo] [--priority low|normal|high|critical] [--workspace PATH] [--auto-cancel-on-critical]\n  sessions list|inspect ID|wait ID|pause ID|resume ID|cancel ID\n  report ID [--format json|text]\n  governor snapshot|status|pressure\n  governor set [--max-memory SIZE] [--cpu-cap-units N] [--safety-reserve SIZE] [--disk-reserve SIZE]\n  scheduler status|queue|inspect ID|explain ID\n  logs [--session ID] [--tail N] [--follow]\n  toolchain list|detect|check [inspect NAME]\n  hardware info|capabilities|pressure\n  daemon start|stop|restart|status|inspect|ping\n  verify PATH\n  artifacts verify PATH\n  benchmark [--baseline optimized-gradle|all|default-gradle|tuned-concurrent|tuned-sequential|rust-only|blood-rust]\n            [--workload single-warm-rn|two-warm-rn] [--repetitions N] [--seed N]\n            [--cache-mode warm|cold] [--artifact apk|aab] [--out DIR] [--dry-run]\n  top|tui|monitor [--refresh-ms N] [--once] [--no-color]\n  cache stats|clear\n"
 }
 
 priv fn usage(message: str) -> CliError {
@@ -186,6 +186,12 @@ priv fn parse_build(args: Vec<str>, start: u64) -> BuildArgs fails { CliError } 
             if saw_art && artifact != "aab" { fail usage("only one of --apk or --aab may be given") }
             artifact = "aab".clone()
             saw_art = true
+            i += 1
+        } else if arg == "--debug" {
+            variant = .Some("debug".clone())
+            i += 1
+        } else if arg == "--release" {
+            variant = .Some("release".clone())
             i += 1
         } else if arg == "--variant" {
             let (v, next) = next_value(args, i, "--variant")?
