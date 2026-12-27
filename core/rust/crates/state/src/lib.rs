@@ -647,6 +647,57 @@ impl Journal {
         })
     }
 
+    /// Updates a non-terminal session's `spec.priority`, bumps generation and
+    /// appends `session.priority_changed` (durable; used by `session.set_priority`).
+    pub fn update_session_priority(
+        &self,
+        id: &str,
+        priority: &str,
+        now_ms: u64,
+    ) -> Result<(SessionRecord, EventRecord), StateError> {
+        let now = to_i64_u64(now_ms, "now_ms")?;
+        self.write(|tx| {
+            let mut session = select_session(tx, id)?
+                .ok_or_else(|| StateError::SessionNotFound(id.to_string()))?;
+            if session.state.is_terminal() {
+                return Err(StateError::InvalidArgument(format!(
+                    "session {} is terminal ({}) and cannot be reprioritized",
+                    session.id, session.state
+                )));
+            }
+            let old = session
+                .spec
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .unwrap_or("normal")
+                .to_string();
+            if let Value::Object(ref mut obj) = session.spec {
+                obj.insert("priority".to_string(), json!(priority));
+            } else {
+                return Err(StateError::CorruptRow("session spec must be a JSON object".into()));
+            }
+            let spec_json = serde_json::to_string(&session.spec)?;
+            let generation = session.generation + 1;
+            let updated = tx.execute(
+                "UPDATE sessions SET spec_json = ?1, generation = ?2, updated_at = ?3 WHERE id = ?4",
+                params![spec_json, generation as i64, now, session.id],
+            )?;
+            if updated != 1 {
+                return Err(StateError::SessionNotFound(session.id.clone()));
+            }
+            session.generation = generation;
+            session.updated_at = now_ms;
+            let event = append_event_tx(
+                tx,
+                Some(&session.id),
+                "session.priority_changed",
+                &json!({"from": old, "to": priority, "priority": priority}),
+                now,
+            )?;
+            Ok((session, event))
+        })
+    }
+
     /// Atomically inserts an active reservation and moves the session from
     /// QUEUED to RESERVED (events: `session.state_changed`, `reservation.created`).
     pub fn reserve_session(

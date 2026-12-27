@@ -17,11 +17,11 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 
 ./install.sh --debug --prefix "$BIN" --home "$HOME_DIR" --no-service > "$TMP/install.log" 2>&1 \
     || { cat "$TMP/install.log" >&2; fail "install.sh failed"; }
-for name in hope hope-top hope-coordinator hope-client; do
+for name in hope hope-top hope-coordinator hope-client hope-policy hope-admin; do
     [ -L "$BIN/$name" ] || fail "installer did not link $name"
     [ -x "$BIN/$name" ] || fail "installed $name is not executable"
 done
-pass "install.sh builds and links hope, hope-top, hope-coordinator, hope-client without manual symlinks"
+pass "install.sh builds and links hope, hope-top, hope-coordinator, hope-client, hope-policy, hope-admin without manual symlinks"
 
 HELP="$(PATH="$BIN:$PATH" "$BIN/hope" --help)"
 printf '%s' "$HELP" | grep -q "daemon start" || fail "installed CLI help missing daemon start"

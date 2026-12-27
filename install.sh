@@ -51,7 +51,7 @@ SYSTEMD_UNIT="$SYSTEMD_DIR/$SERVICE_LABEL.service"
 
 uninstall() {
     local name target
-    for name in hope hope-top hope-coordinator hope-client hope-policy; do
+    for name in hope hope-top hope-coordinator hope-client hope-policy hope-admin; do
         target="$PREFIX/$name"
         if [ -L "$target" ] && readlink "$target" | grep -q "$ROOT"; then
             rm -f "$target"
@@ -111,7 +111,7 @@ if [ "$PROFILE" = "release" ]; then
 else
     RUST_TARGET="$ROOT/core/rust/target/debug"
 fi
-for bin in hope-top hope-coordinator hope-client; do
+for bin in hope-top hope-coordinator hope-client hope-admin; do
     [ -x "$RUST_TARGET/$bin" ] || { echo "install.sh: missing built binary $RUST_TARGET/$bin" >&2; exit 3; }
 done
 [ -x "$ROOT/core/blood/cli/hope" ] || { echo "install.sh: missing Blood CLI core/blood/cli/hope" >&2; exit 3; }
@@ -129,6 +129,7 @@ link_bin hope-top "$RUST_TARGET/hope-top"
 link_bin hope-coordinator "$RUST_TARGET/hope-coordinator"
 link_bin hope-client "$RUST_TARGET/hope-client"
 link_bin hope-policy "$ROOT/core/blood/policy/hope-policy"
+link_bin hope-admin "$RUST_TARGET/hope-admin"
 
 if [ "$INSTALL_SERVICE" = 1 ]; then
     COORD="$RUST_TARGET/hope-coordinator"

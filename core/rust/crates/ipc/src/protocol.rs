@@ -55,6 +55,11 @@ pub const METHOD_REPORT_GET: &str = "report.get";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
 pub const METHOD_PROJECT_PLAN: &str = "project.plan";
 pub const METHOD_ARTIFACT_VERIFY: &str = "artifact.verify";
+pub const METHOD_SESSION_SET_PRIORITY: &str = "session.set_priority";
+pub const METHOD_EVENTS_PRUNE: &str = "events.prune";
+pub const METHOD_RECOVERY_CLEANUP: &str = "recovery.cleanup";
+pub const METHOD_CACHE_GC: &str = "cache.gc";
+pub const METHOD_GOVERNOR_RESET: &str = "governor.reset";
 
 /// Public request methods handled by the coordinator.
 pub const REQUEST_METHODS: &[&str] = &[
@@ -74,6 +79,11 @@ pub const REQUEST_METHODS: &[&str] = &[
     METHOD_EVENTS_SUBSCRIBE,
     METHOD_PROJECT_PLAN,
     METHOD_ARTIFACT_VERIFY,
+    METHOD_SESSION_SET_PRIORITY,
+    METHOD_EVENTS_PRUNE,
+    METHOD_RECOVERY_CLEANUP,
+    METHOD_CACHE_GC,
+    METHOD_GOVERNOR_RESET,
 ];
 
 /// Methods that turn a connection into an event stream after the reply.

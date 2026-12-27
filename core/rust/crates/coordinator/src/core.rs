@@ -27,7 +27,8 @@ use hope_ipc::protocol::{
     METHOD_CACHE_CLEAR, METHOD_CACHE_STATS, METHOD_REPORT_GET, METHOD_SESSION_CANCEL,
     METHOD_SESSION_LIST, METHOD_SESSION_PAUSE, METHOD_SESSION_RESUME, METHOD_SESSION_STATUS,
     METHOD_SESSION_SUBMIT, METHOD_TOOLCHAIN_REPORT, METHOD_PROJECT_PLAN, METHOD_ARTIFACT_VERIFY,
-    PROTOCOL_VERSION,
+    METHOD_SESSION_SET_PRIORITY, METHOD_EVENTS_PRUNE, METHOD_RECOVERY_CLEANUP, METHOD_CACHE_GC,
+    METHOD_GOVERNOR_RESET, PROTOCOL_VERSION,
 };
 use hope_ipc::{Event, EventBus, EventFilter, Handler, HandlerOutcome, Request, RpcError, StreamReply};
 use hope_state::recovery::{reconcile_session_processes, ProcessReconciliation, RecoveryOptions};
@@ -688,7 +689,12 @@ impl Core {
                 "adapter.flutter",
                 "adapter.kotlin",
                 "artifact.verify",
-                "project.plan"
+                "project.plan",
+                "session.set_priority",
+                "events.prune",
+                "recovery.cleanup",
+                "cache.gc",
+                "governor.reset"
             ],
             "policy": {
                 "engine": self.policy_name(),
@@ -1459,6 +1465,117 @@ impl Core {
         }))
     }
 
+    fn handle_session_set_priority(&self, request: &Request) -> Result<Value, RpcError> {
+        reject_unknown_params(&request.params, &["session_id", "priority"])?;
+        let session_id = require_string(&request.params, "session_id")?;
+        let priority = require_string(&request.params, "priority")?;
+        if !["low", "normal", "high", "critical"].contains(&priority.as_str()) {
+            return Err(invalid(
+                "priority must be one of: low, normal, high, critical",
+            ));
+        }
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        let (session, event) = self
+            .journal
+            .update_session_priority(&session_id, &priority, now)
+            .map_err(state_err)?;
+        self.publish_record(event);
+        self.wake_engine();
+        Ok(json!({"changed": true, "session": SessionView::from(session)}))
+    }
+
+    fn handle_events_prune(&self, request: &Request) -> Result<Value, RpcError> {
+        reject_unknown_params(&request.params, &["older_than_ms"])?;
+        let older_than_ms = match request.params.get("older_than_ms") {
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| invalid("param \"older_than_ms\" must be a non-negative integer"))?,
+            None => return Err(invalid("missing required param \"older_than_ms\"")),
+        };
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = self
+            .journal
+            .prune_events(older_than_ms)
+            .map_err(state_err)?;
+        Ok(json!({
+            "pruned": true,
+            "older_than_ms": older_than_ms,
+            "events_removed": removed,
+        }))
+    }
+
+    fn handle_recovery_cleanup(&self) -> Result<Value, RpcError> {
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self
+            .journal
+            .count_active_sessions()
+            .map_err(state_err)?;
+        if active > 0 {
+            return Err(RpcError::new(
+                codes::INVALID_STATE,
+                format!("refusing recovery.cleanup while {active} active session(s) exist"),
+            ));
+        }
+        let report = hope_state::recovery::recover(
+            &self.journal,
+            now_ms(),
+            &self.cancel_cleanup_options(),
+        )
+        .map_err(state_err)?;
+        Ok(json!({"cleanup": report}))
+    }
+
+    fn handle_cache_gc(&self) -> Result<Value, RpcError> {
+        let Some(cache) = &self.cache else {
+            return Ok(json!({
+                "enabled": false,
+                "ran": false,
+                "report": Value::Null,
+                "stats": self.cache_report(),
+            }));
+        };
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pressure = self.governor.snapshot().pressure;
+        let report = cache
+            .enforce_capacity(pressure, now_ms(), 64)
+            .map_err(|e| RpcError::new(e.code(), format!("cache gc failed: {e}")))?;
+        Ok(json!({
+            "enabled": true,
+            "ran": true,
+            "report": report,
+            "stats": self.cache_report(),
+        }))
+    }
+
+    fn handle_governor_reset(&self) -> Result<Value, RpcError> {
+        let _guard = self.ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.governor.snapshot();
+        let outcome = self.governor.reset_policy().map_err(governor_err)?;
+        if outcome.changed {
+            let payload = json!({
+                "changed": true,
+                "reset": true,
+                "previous_generation": before.generation,
+                "generation": outcome.snapshot.generation,
+            });
+            let record = self
+                .journal
+                .append_event(None, "governor.policy_reset", &payload, now_ms())
+                .map_err(state_err)?;
+            self.publish_record(record);
+        }
+        drop(_guard);
+        if outcome.changed {
+            self.wake_engine();
+        }
+        Ok(json!({
+            "governor": outcome.snapshot,
+            "changed": outcome.changed,
+            "policy": {"engine": self.policy_name(), "healthy": self.policy_healthy()},
+        }))
+    }
+
     fn handle_cache_stats(&self) -> Result<Value, RpcError> {
         Ok(self.cache_report())
     }
@@ -1695,6 +1812,11 @@ impl Core {
             METHOD_EVENTS_SUBSCRIBE => HandlerOutcome::Stream(self.handle_subscribe(&request)),
             METHOD_PROJECT_PLAN => HandlerOutcome::Reply(self.handle_project_plan(&request)),
             METHOD_ARTIFACT_VERIFY => HandlerOutcome::Reply(self.handle_artifact_verify(&request)),
+            METHOD_SESSION_SET_PRIORITY => HandlerOutcome::Reply(self.handle_session_set_priority(&request)),
+            METHOD_EVENTS_PRUNE => HandlerOutcome::Reply(self.handle_events_prune(&request)),
+            METHOD_RECOVERY_CLEANUP => HandlerOutcome::Reply(self.handle_recovery_cleanup()),
+            METHOD_CACHE_GC => HandlerOutcome::Reply(self.handle_cache_gc()),
+            METHOD_GOVERNOR_RESET => HandlerOutcome::Reply(self.handle_governor_reset()),
             other => HandlerOutcome::Reply(Err(RpcError::new(
                 codes::UNKNOWN_METHOD,
                 format!("unknown method {other:?}"),
