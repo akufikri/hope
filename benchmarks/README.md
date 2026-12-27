@@ -56,8 +56,12 @@ is 768 MiB, not a hard total RSS limit.
 - Hope admission in the harness uses a 3072 MiB cap and 128 MiB safety reserve;
   B3/B4 legacy conditions remain available for historical comparison. Direct
   B1 samples aggregate all concurrent process trees in one Sampler.
-- `cold`: each sample gets a fresh `GRADLE_USER_HOME`; dependencies/wrapper must
-  be available from network or an external cache. Never deletes user caches.
+- `cold`: each sample gets a fresh `GRADLE_USER_HOME`; the same path is set
+  on the Hope coordinator that launches Gradle, not only on its CLI clients.
+  Dependencies/wrapper must be available from network or an external cache.
+  Never deletes user caches. Baselines containing profile warm-up (`tuned-parity`
+  and `all`) reject cold mode because that warm-up would contaminate the cold
+  cache before the measured build.
 - `--artifact apk|aab` selects `assembleRelease` or `bundleRelease` and the
   matching verifier (`apksigner` or `jarsigner`).
 

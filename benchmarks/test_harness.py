@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import json
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -71,6 +73,30 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(b1["verified_end_to_end_ms"]["median"], 150)
         self.assertEqual(b1["verification_phase_ms"]["count"], 1)
         self.assertEqual(b1["swap_delta_bytes"]["count"], 1)
+
+    def test_cold_mode_rejects_profile_warmup_contamination(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            harness.parse_args(["--baseline", "tuned-parity", "--cache-mode", "cold"])
+        self.assertEqual(failure.exception.code, 2)
+        args = harness.parse_args(["--baseline", "blood-rust", "--cache-mode", "cold"])
+        self.assertEqual(args.cache_mode, "cold")
+
+    def test_coordinator_environment_uses_same_cold_gradle_home(self):
+        tc = {"sdk": "/sdk", "jdk": "/jdk"}
+        sample_dir = Path("/sample")
+        with patch.dict(harness.os.environ, {
+            "GRADLE_USER_HOME": "/user-gradle",
+            "GRADLE_OPTS": "-Xmx3g",
+            "HOPE_GRADLE_OPTS": "-Xmx4g",
+        }):
+            cold = harness.hope_coordinator_env(tc, sample_dir, "cold")
+            warm = harness.hope_coordinator_env(tc, sample_dir, "warm")
+        self.assertEqual(cold["GRADLE_USER_HOME"], "/sample/cold-gradle-home")
+        self.assertEqual(warm["GRADLE_USER_HOME"], "/user-gradle")
+        self.assertNotIn("GRADLE_OPTS", cold)
+        self.assertNotIn("HOPE_GRADLE_OPTS", cold)
+        self.assertEqual(cold["ANDROID_HOME"], "/sdk")
+        self.assertEqual(cold["JAVA_HOME"], "/jdk")
 
     def test_gradle_verified_timing_requires_successful_verification(self):
         args = SimpleNamespace(workload="single-warm-rn", artifact="apk", cache_mode="warm")
