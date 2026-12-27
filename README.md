@@ -381,12 +381,15 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   coordinator restart returns to CLI flags/defaults.
 - **Planner/scheduler constants** (demand margins, priority weights, aging) are
   provisional heuristics, not benchmarked measurements.
-- **Benchmark status:** `benchmarks/harness.py` and `hope benchmark` implement
-  H02 (B0-B4, two-warm-rn/single-warm-rn, raw JSONL + summary); measured H13
-  results and the H14 private alpha are not published yet. Disk I/O and energy
-  are reported as null until a probe supplies them.
-- **Not implemented yet:** Windows support, H13 measured benchmark publication,
-  H14 private alpha, and the proposed CI/TUI `init`/`config` file workflows.
+- **Benchmark status:** [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)
+  publishes measured H13 B0–B4 results, raw data and environment metadata for
+  MacBookAir10,1 (Apple M1, 8 GiB, macOS 27.2.1: 25/25 runs verified). The
+  scheduling gates are **not met**: B3/B4 makespan regressed about +138/+140%
+  vs B1 and peak RSS was higher; swap growth could not be demonstrated on a
+  zero-swap baseline. Public release and H14 private alpha remain blocked
+  pending a scope/pivot decision; disk I/O and energy are reported as null.
+- **Not implemented yet:** Windows support, H14 private alpha, and the proposed
+  CI/TUI `init` file workflow.
 
 ## Contributing workflow
 

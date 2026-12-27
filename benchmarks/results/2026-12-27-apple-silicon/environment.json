@@ -1,0 +1,68 @@
+{
+  "agp": "8.12.0",
+  "artifact": "apk",
+  "background": {
+    "process_count": 464,
+    "top_process_names": [
+      "omp",
+      "Microsoft Edge",
+      "tern",
+      "tern",
+      "Microsoft Edge Helper (Aperitif Renderer)",
+      "Microsoft Edge Helper (Aperitif Renderer)",
+      "com.apple.DriverKit-AppleBCMWLAN",
+      "Microsoft Edge Helper (Aperitif)"
+    ]
+  },
+  "baseline": "optimized-gradle",
+  "cache_mode": "warm",
+  "captured_at": "2026-12-27T03:22:58+00:00",
+  "cpu_brand": "Apple M1",
+  "git": {
+    "head": "309b83d87b4d336e55345ce12e329db31c4933f6",
+    "status": "M benchmarks/harness.py\n?? benchmarks/results/"
+  },
+  "gradle_wrapper": "8.14",
+  "kotlin_gradle_plugin": "2.2.21",
+  "logical_cores": 8,
+  "machine": "MacBookAir10,1",
+  "memory_accounting": "sum RSS of build process tree sampled every 100ms; excludes coordinator, policy worker and probe",
+  "memory_bytes": 8589934592,
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+  "pinned_fixture": "fixtures/real-toolchain/rn-expo-app@HEAD",
+  "platform": "darwin",
+  "power": "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=23134307)\t67%; discharging; 2:36 remaining present: true",
+  "pressure_definition": "kernel pressure level >= 2 sampled every 100ms; null on non-macOS",
+  "repetitions": 5,
+  "responsiveness_definition": "p95 scheduling lateness of 20ms sleep probe on same machine",
+  "seed": 20261227,
+  "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+  "toolchain": {
+    "android_sdk": "$HOME/android-sdk",
+    "blood": "blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "gradle": "/opt/homebrew/Cellar/gradle/8.14/bin/gradle",
+    "gradle_version": [
+      "------------------------------------------------------------",
+      "Gradle 8.14",
+      "------------------------------------------------------------",
+      "",
+      "Build time:    2025-04-25 09:29:08 UTC",
+      "Revision:      34c560e3be961658a6fbcd7170ec2443a228b109",
+      "",
+      "Kotlin:        2.0.21"
+    ],
+    "java_version": [
+      "openjdk version \"17.0.14\" 2025-01-21 LTS",
+      "OpenJDK Runtime Environment Zulu17.56+15-CA (build 17.0.14+7-LTS)",
+      "OpenJDK 64-Bit Server VM Zulu17.56+15-CA (build 17.0.14+7-LTS, mixed mode, sharing)"
+    ],
+    "jdk": "/Library/Java/JavaVirtualMachines/zulu-17.jdk/Contents/Home"
+  },
+  "uname": "Darwin dev.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:46:57 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8103 arm64",
+  "unsupported_metrics": [
+    "disk_io_bytes",
+    "energy_joules"
+  ],
+  "workload": "two-warm-rn"
+}
