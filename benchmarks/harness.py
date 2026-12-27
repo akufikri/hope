@@ -523,6 +523,14 @@ def gradle_env(tc, cache_dir):
     return env
 
 
+def hope_coordinator_env(tc, sample_dir, cache_mode):
+    cache_dir = sample_dir / "cold-gradle-home" if cache_mode == "cold" else None
+    env = gradle_env(tc, cache_dir)
+    env.pop("GRADLE_OPTS", None)
+    env.pop("HOPE_GRADLE_OPTS", None)
+    return env
+
+
 def prepare_binaries(args):
     if args.skip_build:
         coord = ROOT / "core/rust/target/debug/hope-coordinator"
@@ -831,9 +839,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         pass
     else:
         cmd += ["--policy-worker", str(bins["policy"]), "--policy-timeout-ms", "5000"]
-    coord_env = os.environ.copy()
-    coord_env.pop("GRADLE_OPTS", None)
-    coord_env.pop("HOPE_GRADLE_OPTS", None)
+    coord_env = hope_coordinator_env(tc, sample_dir, args.cache_mode)
     with open(log_path, "w") as log_file:
         coord = subprocess.Popen(cmd, cwd=str(ROOT), env=coord_env,
                                  stdout=log_file, stderr=subprocess.STDOUT)
@@ -1037,6 +1043,8 @@ def parse_args(argv):
         parser.error("--repetitions must be >= 1")
     if args.repetitions > 100:
         parser.error("--repetitions must be <= 100")
+    if args.cache_mode == "cold" and any(CONDITIONS[c].get("profile_warm") for c in BASELINES[args.baseline]):
+        parser.error("cold cache mode is incompatible with Hope profile warm-up; select a baseline without profile warm-up")
     return args
 
 
