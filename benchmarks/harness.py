@@ -636,8 +636,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         "errors": errors,
     }
 
-def wait_hello(tc, bins, home, want_blood, timeout=15):
-    socket = home / "run/coordinator.sock"
+def wait_hello(tc, bins, socket, want_blood, timeout=15):
     deadline = time.time() + timeout
     last = ""
     while time.time() < deadline:
@@ -674,10 +673,22 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
     ws_list = [copy_project(template, sample_dir, i) for i in range(WORKLOADS[args.workload]["projects"])]
     home = sample_dir / "coord-home"
     home.mkdir(parents=True, exist_ok=True)
+    # Keep the Unix socket path short: deep out_dir paths exceed macOS/Linux
+    # sockaddr_un SUN_LEN even when the state home itself is valid.
+    short_idx = sample_dir.name.rsplit("-", 1)[-1]
+    tmp_root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    socket_dir = tmp_root.resolve() / ("hope-b-%d-%s" % (os.getpid(), short_idx))
+    socket_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(socket_dir, 0o700)
+    socket_path = socket_dir / "s.sock"
+    try:
+        socket_path.unlink()
+    except FileNotFoundError:
+        pass
     log_path = out_dir / "work" / "logs" / ("%s-%s.log" % (cond, sample_dir.name))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(bins["coord"]), "--home", str(home),
+        str(bins["coord"]), "--home", str(home), "--socket", str(socket_path),
         "--telemetry-interval-ms", "0", "--idle-grace-ms", "60000",
         "--memory-cap-mb", "2048", "--safety-reserve-mb", "128", "--disk-reserve-mb", "256",
         "--partial-frame-timeout-ms", "1000", "--write-timeout-ms", "2000",
@@ -693,7 +704,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
     with open(log_path, "w") as log_file:
         coord = subprocess.Popen(cmd, cwd=str(ROOT), stdout=log_file, stderr=subprocess.STDOUT)
     try:
-        wait_hello(tc, bins, home, not cfg["fallback"])
+        wait_hello(tc, bins, socket_path, not cfg["fallback"])
         baseline_snapshot = ps_snapshot()
         baseline_pids = descendants(baseline_snapshot, coord.pid)
         env = os.environ.copy()
@@ -713,7 +724,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         try:
             for ws in ws_list:
                 cli_cmd = [
-                    str(bins["blood_cli"]), "--home", str(home), "build",
+                    str(bins["blood_cli"]), "--home", str(home), "--socket", str(socket_path), "build",
                     "--apk" if args.artifact == "apk" else "--aab",
                     "--workspace", str(ws),
                 ]
@@ -789,6 +800,11 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         }
     finally:
         stop_coordinator(coord)
+        try:
+            socket_path.unlink()
+        except FileNotFoundError:
+            pass
+        shutil.rmtree(socket_dir, ignore_errors=True)
         if args.keep_work:
             pass
         else:

@@ -18,5 +18,7 @@
 | H15 | P1 | Flutter/Kotlin adapters | H14 | Compatibility fixtures pass |
 | H16 | P1 | Shared cache and TUI | H14 | Cache integrity and UI tests |
 | H17 | P1 | Linux support | H14 | Capability and process tests |
+
+H13 raw results are published in [`benchmarks/RESULTS.md`](../benchmarks/RESULTS.md) (2026-12-27, Apple M1 8 GiB, 5 repetitions per B0–B4 condition, 25/25 verified). The proposed performance gates failed (B3/B4 makespan +138%/+140% vs B1; higher peak RSS; responsiveness ~flat; swap baseline zero), so H14 remains blocked pending the BRD scope/pivot decision and no performance claim is made.
 ## Delivery rules
 Each task requires review, tests, docs and no known critical security regressions. Do not proceed to public release until H01–H13 pass or documented scope changes are approved. Owners and estimates remain TBD.
