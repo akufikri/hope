@@ -237,11 +237,13 @@ class Sampler(threading.Thread):
         # direct Gradle projects), sample all roots into one aggregate RSS/CPU.
         self.roots = list(roots) if roots is not None else None
         self.auxiliary_roots = set()
+        self.probe_pid = None
         self.auxiliary_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.peak_rss_bytes = None
         self.peak_root_tree_rss_bytes = None
         self.peak_attributable_rss_bytes = None
+        self.peak_probe_rss_bytes = None
         self.peak_pids = 0
         self.peak_rss_samples = 0
         self.max_cpu_by_pid = {}
@@ -253,9 +255,11 @@ class Sampler(threading.Thread):
         self.samples = 0
         self.read_pressure = pressure_reader()
 
-    def add_auxiliary_root(self, pid):
+    def add_auxiliary_root(self, pid, probe=False):
         with self.auxiliary_lock:
             self.auxiliary_roots.add(pid)
+            if probe:
+                self.probe_pid = pid
 
     def run(self):
         last_pressure = None
@@ -296,6 +300,12 @@ class Sampler(threading.Thread):
                 attributable.add(self.root_pid)
             with self.auxiliary_lock:
                 auxiliary_roots = tuple(self.auxiliary_roots)
+                probe_pid = self.probe_pid
+            if probe_pid in snap_pids:
+                probe_tree = descendants(snap, probe_pid) | {probe_pid}
+                probe_rss = sum(e["rss"] for e in snap if e["pid"] in probe_tree)
+                if self.peak_probe_rss_bytes is None or probe_rss > self.peak_probe_rss_bytes:
+                    self.peak_probe_rss_bytes = probe_rss
             for pid in auxiliary_roots:
                 if pid in snap_pids:
                     attributable.add(pid)
@@ -383,6 +393,7 @@ def summarize(samples):
             "verification_phase_ms": stats("verification_phase_ms"),
             "peak_managed_memory_bytes": stats("peak_managed_memory_bytes"),
             "peak_attributable_rss_bytes": stats("peak_attributable_rss_bytes"),
+            "peak_probe_rss_bytes": stats("peak_probe_rss_bytes"),
             "hope_startup_tree_rss_bytes": stats("hope_startup_tree_rss_bytes"),
             "hope_peak_coordinator_tree_rss_bytes": stats("hope_peak_coordinator_tree_rss_bytes"),
             "swap_delta_bytes": stats("swap_delta_bytes"),
@@ -634,6 +645,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
     samplers = []
     peak_rss = None
     peak_attributable_rss = None
+    peak_probe_rss = None
     peak_pids = 0
     cpu_by_pid = {}
     pressure_counts = {}
@@ -649,7 +661,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
             roots = [(proc.pid, proc.pid, True) for proc, _cmd in procs]
             sampler = Sampler(procs[0][0].pid, set(), pgid=procs[0][0].pid,
                               include_root=True, roots=roots)
-            sampler.add_auxiliary_root(probe.pid)
+            sampler.add_auxiliary_root(probe.pid, probe=True)
             sampler.start()
             samplers.append(sampler)
             for proc, _cmd in procs:
@@ -662,7 +674,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, start_new_session=True)
                 sampler = Sampler(proc.pid, set(), pgid=proc.pid, include_root=True)
-                sampler.add_auxiliary_root(probe.pid)
+                sampler.add_auxiliary_root(probe.pid, probe=True)
                 sampler.start()
                 samplers.append(sampler)
                 out, err = proc.communicate(timeout=300)
@@ -686,6 +698,8 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
             peak_rss = max(peak_rss or 0, sampler.peak_rss_bytes)
         if sampler.peak_attributable_rss_bytes is not None:
             peak_attributable_rss = max(peak_attributable_rss or 0, sampler.peak_attributable_rss_bytes)
+        if sampler.peak_probe_rss_bytes is not None:
+            peak_probe_rss = max(peak_probe_rss or 0, sampler.peak_probe_rss_bytes)
         peak_pids = max(peak_pids, sampler.peak_pids)
         pressure_warn += sampler.pressure_warning_seconds
         for key, val in sampler.pressure_counts.items():
@@ -696,6 +710,8 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         peak_rss = None
     if peak_rss is None or any(s.peak_attributable_rss_bytes is None for s in samplers):
         peak_attributable_rss = None
+    if not samplers or any(s.peak_probe_rss_bytes is None for s in samplers):
+        peak_probe_rss = None
     pressure_observed = bool(samplers) and all(
         s.samples >= 2 and s.pressure_counts and not s.pressure_missing_samples and not s.snapshot_failures
         for s in samplers
@@ -730,6 +746,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         "queue_time_ms": 0.0,
         "peak_managed_memory_bytes": peak_rss,
         "peak_attributable_rss_bytes": peak_attributable_rss,
+        "peak_probe_rss_bytes": peak_probe_rss,
         "peak_managed_processes": peak_pids,
         "process_snapshot_count": sum(s.samples for s in samplers),
         "process_snapshot_failures": sum(s.snapshot_failures for s in samplers),
@@ -856,7 +873,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         started = time.perf_counter()
         sampler = Sampler(coord.pid, baseline_pids, include_root=False)
         probe = start_probe()
-        sampler.add_auxiliary_root(probe.pid)
+        sampler.add_auxiliary_root(probe.pid, probe=True)
         sampler.start()
         cli_procs = []
         try:
@@ -934,6 +951,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
             ),
             "hope_startup_tree_rss_bytes": startup_tree_rss,
             "hope_peak_coordinator_tree_rss_bytes": sampler.peak_root_tree_rss_bytes,
+            "peak_probe_rss_bytes": sampler.peak_probe_rss_bytes,
             "peak_managed_processes": sampler.peak_pids,
             "process_snapshot_count": sampler.samples,
             "process_snapshot_failures": sampler.snapshot_failures,

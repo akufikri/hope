@@ -84,7 +84,7 @@ class HarnessTest(unittest.TestCase):
                 proc.poll.return_value = 0
                 sampler = MagicMock(
                     peak_rss_bytes=4096, peak_attributable_rss_bytes=8192,
-                    peak_pids=1, pressure_warning_samples=0,
+                    peak_probe_rss_bytes=1024, peak_pids=1, pressure_warning_samples=0,
                     pressure_warning_seconds=0.0, pressure_counts={"1": 2},
                     max_cpu_by_pid={}, samples=2,
                     pressure_missing_samples=missing_pressure, snapshot_failures=failed_snapshots,
@@ -107,6 +107,7 @@ class HarnessTest(unittest.TestCase):
                 self.assertEqual(result["verified_end_to_end_ms"], 3000.0 if verified else None)
                 self.assertEqual(result["process_snapshot_failures"], failed_snapshots)
                 self.assertEqual(result["peak_attributable_rss_bytes"], 8192)
+                self.assertEqual(result["peak_probe_rss_bytes"], 1024)
                 self.assertEqual(result["responsiveness_p50_ms"], 0.5)
                 self.assertEqual(result["responsiveness_p95_ms"], 1.0)
                 self.assertEqual(result["responsiveness_p99_ms"], 2.0)
@@ -153,13 +154,14 @@ class HarnessTest(unittest.TestCase):
             {"pid": 45, "ppid": 1, "pgid": 45, "rss": 1024, "cpu": 0.1},
         ]
         sampler.add_auxiliary_root(43)
-        sampler.add_auxiliary_root(45)
+        sampler.add_auxiliary_root(45, probe=True)
         with patch.object(harness, "ps_snapshot", return_value=snapshot):
             sampler.start()
             sampler.stop()
         self.assertEqual(sampler.peak_rss_bytes, 8192)
         self.assertEqual(sampler.peak_root_tree_rss_bytes, 14336)
         self.assertEqual(sampler.peak_attributable_rss_bytes, 15360)
+        self.assertEqual(sampler.peak_probe_rss_bytes, 1024)
 
     def test_sampler_records_observed_process_rss(self):
         sampler = harness.Sampler(42, set())
