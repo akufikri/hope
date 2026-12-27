@@ -70,18 +70,46 @@ fixture/protocol. Gradle wrapper generation uses the installed Gradle binary.
 - **Makespan**: wall time from launching the sample's builds until all builds
   have completed. Queue time is the sum of per-session wait from creation to
   `process.started` for Hope conditions; 0 for direct Gradle.
+- **Verified end-to-end**: `verified_end_to_end_ms` runs from sample start to
+  the end of all artifact verification, or is `null` if any artifact fails.
+  `verification_phase_ms` measures the harness verification loop, including
+  its bookkeeping; the existing `makespan_ms` remains the historical metric.
+  Hope may already verify artifacts internally before its CLI exits.
 - **Peak managed memory**: 100 ms sampling of `ps` RSS summed over the build
   process tree. Direct Gradle includes the wrapper/JVM process group and
   descendants. Hope conditions exclude the coordinator, policy worker and
   probe; only build processes are summed. `disk_io_bytes` and `energy_joules`
   are written as `null` (not measured, not fabricated); a future probe can add
   them. `cpu_seconds_observed` is the max observed CPU time per sampled PID.
-- **System pressure**: macOS `kern.memorystatus_vm_pressure_level` sampled every
-  100 ms; duration counts samples with raw level >= 2. Non-macOS is null.
+  A sample with no observed build process is reported as `null`, not zero.
+  Intermittent polling failures can still underestimate an observed peak;
+  `process_snapshot_count` and `process_snapshot_failures` expose coverage.
+- **Candidate attributable RSS**: `peak_attributable_rss_bytes` takes the peak
+  of simultaneous RSS sums across the sampled build process trees and the probe;
+  Hope samples also include the coordinator, policy worker and observed CLI
+  trees. PIDs are deduplicated within each snapshot. Detached or reparented
+  processes, PID reuse, missed short-lived processes, and shared-page double
+  counting remain unresolved, so this is not yet a release-gate metric.
+- **Hope startup tree RSS**: `hope_startup_tree_rss_bytes` is one `ps` snapshot
+  of the coordinator and its descendants after the readiness check, before
+  profile warm-up. It is not a sustained idle measurement and does not prove
+  the idle-memory gate; summed RSS can count shared pages more than once.
+- **Hope coordinator-tree peak RSS**: `hope_peak_coordinator_tree_rss_bytes`
+  is the maximum simultaneous RSS sum of the coordinator and its descendants
+  during the build. It includes the policy worker and observed build children,
+  but excludes the CLI clients, probe and detached processes. It is not a
+  complete Hope footprint and must not be added to build-tree peak RSS.
+- **System pressure**: macOS `kern.memorystatus_vm_pressure_level` is polled
+  after each process snapshot. Duration estimates elapsed monotonic time between
+  readings whose starting level is >= 2; the final unobserved interval is not
+  included. This differs from older sample-count-based results. Duration is
+  `null` if fewer than two readings or any readings or process snapshots are
+  missing; `pressure_missing_samples` reports unavailable pressure readings.
 - **Swap delta**: `sysctl -n vm.swapusage` used bytes before/after a sample
   (may include unrelated system activity; raw values are kept).
 - **Responsiveness**: separate `benchmarks/probe.py` process sleeps 20 ms and
-  reports p95 scheduling lateness (`elapsed - 20ms`), not an app frame metric.
+  reports p50, p95 and p99 scheduling lateness (`elapsed - 20ms`), not an app
+  frame metric. No idle-jitter calibration is performed.
 - **Artifact correctness**: build exit code 0, artifact exists (>10 KB), and
   `apksigner verify --verbose` / `jarsigner -verify -strict` accepts it.
 

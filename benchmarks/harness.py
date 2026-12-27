@@ -179,7 +179,7 @@ def parse_ps_time(text):
 def ps_snapshot():
     proc = run_cmd(["ps", "-axo", "pid=,ppid=,pgid=,rss=,time="], timeout=5)
     if not proc or proc.returncode != 0:
-        return []
+        return None
     out = []
     for line in proc.stdout.splitlines():
         fields = line.split()
@@ -215,6 +215,15 @@ def descendants(snapshot, root_pid):
     return result
 
 
+def process_tree_rss(snapshot, root_pid):
+    """Return summed RSS for a present process and its descendants."""
+    if not any(entry["pid"] == root_pid for entry in snapshot):
+        return None
+    pids = descendants(snapshot, root_pid)
+    pids.add(root_pid)
+    return sum(entry["rss"] for entry in snapshot if entry["pid"] in pids)
+
+
 class Sampler(threading.Thread):
     """Polls build process-tree RSS/CPU and system pressure while a sample runs."""
 
@@ -227,19 +236,38 @@ class Sampler(threading.Thread):
         # When multiple independent process trees run concurrently (e.g. two
         # direct Gradle projects), sample all roots into one aggregate RSS/CPU.
         self.roots = list(roots) if roots is not None else None
+        self.auxiliary_roots = set()
+        self.auxiliary_lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.peak_rss_bytes = 0
+        self.peak_rss_bytes = None
+        self.peak_root_tree_rss_bytes = None
+        self.peak_attributable_rss_bytes = None
         self.peak_pids = 0
         self.peak_rss_samples = 0
         self.max_cpu_by_pid = {}
         self.pressure_counts = {}
         self.pressure_warning_samples = 0
+        self.pressure_warning_seconds = 0.0
+        self.pressure_missing_samples = 0
+        self.snapshot_failures = 0
         self.samples = 0
         self.read_pressure = pressure_reader()
 
+    def add_auxiliary_root(self, pid):
+        with self.auxiliary_lock:
+            self.auxiliary_roots.add(pid)
+
     def run(self):
+        last_pressure = None
+        last_pressure_at = None
         while not self.stop_event.is_set():
             snap = ps_snapshot()
+            if snap is None:
+                self.snapshot_failures += 1
+                last_pressure = None
+                last_pressure_at = None
+                self.stop_event.wait(SAMPLE_INTERVAL_S)
+                continue
             snap_pids = {e["pid"] for e in snap}
             monitored = set()
             if self.roots is not None:
@@ -252,15 +280,33 @@ class Sampler(threading.Thread):
                         monitored.add(root_pid)
             else:
                 monitored = descendants(snap, self.root_pid) if self.root_pid else set()
+                if self.root_pid in snap_pids:
+                    root_tree = monitored | {self.root_pid}
+                    tree_rss = sum(e["rss"] for e in snap if e["pid"] in root_tree)
+                    if self.peak_root_tree_rss_bytes is None or tree_rss > self.peak_root_tree_rss_bytes:
+                        self.peak_root_tree_rss_bytes = tree_rss
                 if self.pgid is not None:
                     monitored.update(e["pid"] for e in snap if e["pgid"] == self.pgid)
                 if self.include_root and self.root_pid in snap_pids:
                     monitored.add(self.root_pid)
                 if not self.include_root:
                     monitored.discard(self.root_pid)
+            attributable = set(monitored)
+            if self.roots is None and self.root_pid in snap_pids:
+                attributable.add(self.root_pid)
+            with self.auxiliary_lock:
+                auxiliary_roots = tuple(self.auxiliary_roots)
+            for pid in auxiliary_roots:
+                if pid in snap_pids:
+                    attributable.add(pid)
+                attributable.update(descendants(snap, pid))
+            if attributable:
+                attributable_rss = sum(e["rss"] for e in snap if e["pid"] in attributable)
+                if self.peak_attributable_rss_bytes is None or attributable_rss > self.peak_attributable_rss_bytes:
+                    self.peak_attributable_rss_bytes = attributable_rss
             monitored.difference_update(self.baseline_pids)
             rss = sum(e["rss"] for e in snap if e["pid"] in monitored)
-            if rss > self.peak_rss_bytes:
+            if monitored and (self.peak_rss_bytes is None or rss > self.peak_rss_bytes):
                 self.peak_rss_bytes = rss
                 self.peak_pids = len(monitored)
             for e in snap:
@@ -269,11 +315,20 @@ class Sampler(threading.Thread):
                     if e["cpu"] > prev:
                         self.max_cpu_by_pid[e["pid"]] = e["cpu"]
             level = self.read_pressure()
+            pressure_at = time.monotonic()
             if level is not None:
+                if last_pressure is not None and last_pressure >= 2:
+                    self.pressure_warning_seconds += pressure_at - last_pressure_at
+                last_pressure = level
+                last_pressure_at = pressure_at
                 key = str(level)
                 self.pressure_counts[key] = self.pressure_counts.get(key, 0) + 1
                 if level >= 2:
                     self.pressure_warning_samples += 1
+            else:
+                self.pressure_missing_samples += 1
+                last_pressure = None
+                last_pressure_at = None
             self.samples += 1
             self.stop_event.wait(SAMPLE_INTERVAL_S)
 
@@ -324,10 +379,17 @@ def summarize(samples):
             "failure_rate": round(sum(1 for r in rows if not r["success"]) / len(rows), 4),
             "artifact_correct_rate": round(sum(1 for r in rows if r["artifact_ok"]) / len(rows), 4),
             "makespan_ms": stats("makespan_ms"),
+            "verified_end_to_end_ms": stats("verified_end_to_end_ms"),
+            "verification_phase_ms": stats("verification_phase_ms"),
             "peak_managed_memory_bytes": stats("peak_managed_memory_bytes"),
+            "peak_attributable_rss_bytes": stats("peak_attributable_rss_bytes"),
+            "hope_startup_tree_rss_bytes": stats("hope_startup_tree_rss_bytes"),
+            "hope_peak_coordinator_tree_rss_bytes": stats("hope_peak_coordinator_tree_rss_bytes"),
             "swap_delta_bytes": stats("swap_delta_bytes"),
             "pressure_warning_duration_ms": stats("pressure_warning_duration_ms"),
+            "responsiveness_p50_ms": stats("responsiveness_p50_ms"),
             "responsiveness_p95_ms": stats("responsiveness_p95_ms"),
+            "responsiveness_p99_ms": stats("responsiveness_p99_ms"),
             "cpu_seconds_observed": stats("cpu_seconds_observed"),
             "queue_time_ms": stats("queue_time_ms"),
             "median_makespan_ms": statistics.median(durations) if durations else None,
@@ -550,7 +612,7 @@ def stop_probe(proc):
         data = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
     except Exception:
         data = {}
-    return data.get("p95_ms"), data.get("samples")
+    return data.get("p50_ms"), data.get("p95_ms"), data.get("p99_ms"), data.get("samples")
 
 
 def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
@@ -570,7 +632,8 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
     procs = []
     results = []
     samplers = []
-    peak_rss = 0
+    peak_rss = None
+    peak_attributable_rss = None
     peak_pids = 0
     cpu_by_pid = {}
     pressure_counts = {}
@@ -586,6 +649,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
             roots = [(proc.pid, proc.pid, True) for proc, _cmd in procs]
             sampler = Sampler(procs[0][0].pid, set(), pgid=procs[0][0].pid,
                               include_root=True, roots=roots)
+            sampler.add_auxiliary_root(probe.pid)
             sampler.start()
             samplers.append(sampler)
             for proc, _cmd in procs:
@@ -598,6 +662,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, start_new_session=True)
                 sampler = Sampler(proc.pid, set(), pgid=proc.pid, include_root=True)
+                sampler.add_auxiliary_root(probe.pid)
                 sampler.start()
                 samplers.append(sampler)
                 out, err = proc.communicate(timeout=300)
@@ -608,7 +673,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         for sampler in samplers:
             if sampler.is_alive():
                 sampler.stop()
-        p95, probe_samples = stop_probe(probe)
+        p50, p95, p99, probe_samples = stop_probe(probe)
         for proc, _cmd in procs:
             if proc.poll() is None:
                 proc.kill()
@@ -617,15 +682,27 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
                 except Exception:
                     pass
     for sampler in samplers:
-        peak_rss = max(peak_rss, sampler.peak_rss_bytes)
+        if sampler.peak_rss_bytes is not None:
+            peak_rss = max(peak_rss or 0, sampler.peak_rss_bytes)
+        if sampler.peak_attributable_rss_bytes is not None:
+            peak_attributable_rss = max(peak_attributable_rss or 0, sampler.peak_attributable_rss_bytes)
         peak_pids = max(peak_pids, sampler.peak_pids)
-        pressure_warn += sampler.pressure_warning_samples
+        pressure_warn += sampler.pressure_warning_seconds
         for key, val in sampler.pressure_counts.items():
             pressure_counts[key] = pressure_counts.get(key, 0) + val
         for pid, cpu in sampler.max_cpu_by_pid.items():
             cpu_by_pid[pid] = max(cpu_by_pid.get(pid, 0.0), cpu)
+    if not samplers or any(s.peak_rss_bytes is None for s in samplers):
+        peak_rss = None
+    if peak_rss is None or any(s.peak_attributable_rss_bytes is None for s in samplers):
+        peak_attributable_rss = None
+    pressure_observed = bool(samplers) and all(
+        s.samples >= 2 and s.pressure_counts and not s.pressure_missing_samples and not s.snapshot_failures
+        for s in samplers
+    )
     successes = []
     errors = []
+    verification_started = time.perf_counter()
     for idx, ws in enumerate(ws_list):
         rc = results[idx][0] if idx < len(results) else 1
         errors_text = results[idx][2] if idx < len(results) else ""
@@ -638,6 +715,7 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         else:
             errors.append("gradle exit %s: %s" % (rc, (errors_text or "")[-500:]))
         successes.append(ok)
+    verification_finished = time.perf_counter()
     swap_after = read_swap_used_bytes()
     return {
         "condition": cond,
@@ -647,13 +725,21 @@ def run_gradle_sample(tc, cond, sample_dir, template, args, out_dir):
         "cache_mode": args.cache_mode,
         "artifact": args.artifact,
         "makespan_ms": makespan_ms,
+        "verified_end_to_end_ms": round((verification_finished - started) * 1000.0, 3) if all(successes) else None,
+        "verification_phase_ms": round((verification_finished - verification_started) * 1000.0, 3),
         "queue_time_ms": 0.0,
         "peak_managed_memory_bytes": peak_rss,
+        "peak_attributable_rss_bytes": peak_attributable_rss,
         "peak_managed_processes": peak_pids,
+        "process_snapshot_count": sum(s.samples for s in samplers),
+        "process_snapshot_failures": sum(s.snapshot_failures for s in samplers),
+        "pressure_missing_samples": sum(s.pressure_missing_samples for s in samplers),
         "cpu_seconds_observed": round(sum(cpu_by_pid.values()), 3) if cpu_by_pid else None,
-        "pressure_warning_duration_ms": round(pressure_warn * SAMPLE_INTERVAL_S * 1000.0, 1),
+        "pressure_warning_duration_ms": round(pressure_warn * 1000.0, 1) if pressure_observed else None,
         "pressure_raw_counts": pressure_counts,
+        "responsiveness_p50_ms": p50,
         "responsiveness_p95_ms": p95,
+        "responsiveness_p99_ms": p99,
         "responsiveness_probe_samples": probe_samples,
         "swap_used_after_bytes": swap_after,
         "artifact_ok": all(successes),
@@ -737,6 +823,9 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
     try:
         wait_hello(tc, bins, socket_path, not cfg["fallback"])
         baseline_snapshot = ps_snapshot()
+        if baseline_snapshot is None:
+            raise BenchError(4, "could not capture baseline process snapshot")
+        startup_tree_rss = process_tree_rss(baseline_snapshot, coord.pid)
         baseline_pids = descendants(baseline_snapshot, coord.pid)
         env = os.environ.copy()
         env["ANDROID_HOME"] = tc["sdk"]
@@ -766,8 +855,9 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
                     warm_proc.returncode, (warm_proc.stderr or warm_proc.stdout)[-500:]))
         started = time.perf_counter()
         sampler = Sampler(coord.pid, baseline_pids, include_root=False)
-        sampler.start()
         probe = start_probe()
+        sampler.add_auxiliary_root(probe.pid)
+        sampler.start()
         cli_procs = []
         try:
             for ws in ws_list:
@@ -776,10 +866,10 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
                     "--apk" if args.artifact == "apk" else "--aab",
                     "--workspace", str(ws),
                 ]
-                cli_procs.append(
-                    subprocess.Popen(cli_cmd, cwd=str(ROOT), env=env, text=True,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                )
+                cli_proc = subprocess.Popen(cli_cmd, cwd=str(ROOT), env=env, text=True,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                cli_procs.append(cli_proc)
+                sampler.add_auxiliary_root(cli_proc.pid)
             cli_results = []
             for proc in cli_procs:
                 out, err = proc.communicate(timeout=300)
@@ -787,7 +877,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
             makespan_ms = round((time.perf_counter() - started) * 1000.0, 3)
         finally:
             sampler.stop()
-            p95, probe_samples = stop_probe(probe)
+            p50, p95, p99, probe_samples = stop_probe(probe)
             for proc in cli_procs:
                 if proc.poll() is None:
                     proc.kill()
@@ -799,6 +889,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
         successes = []
         errors = []
         queue_times = []
+        verification_started = time.perf_counter()
         for idx, ws in enumerate(ws_list):
             rc, out, err = cli_results[idx]
             ok = rc == 0
@@ -824,6 +915,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
             except Exception:
                 sid = None
             successes.append(ok)
+        verification_finished = time.perf_counter()
         queue_ms = float(sum(queue_times)) if queue_times else 0.0
         return {
             "condition": cond,
@@ -833,13 +925,29 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
             "cache_mode": args.cache_mode,
             "artifact": args.artifact,
             "makespan_ms": makespan_ms,
+            "verified_end_to_end_ms": round((verification_finished - started) * 1000.0, 3) if all(successes) else None,
+            "verification_phase_ms": round((verification_finished - verification_started) * 1000.0, 3),
             "queue_time_ms": queue_ms,
             "peak_managed_memory_bytes": sampler.peak_rss_bytes,
+            "peak_attributable_rss_bytes": (
+                sampler.peak_attributable_rss_bytes if sampler.peak_rss_bytes is not None else None
+            ),
+            "hope_startup_tree_rss_bytes": startup_tree_rss,
+            "hope_peak_coordinator_tree_rss_bytes": sampler.peak_root_tree_rss_bytes,
             "peak_managed_processes": sampler.peak_pids,
+            "process_snapshot_count": sampler.samples,
+            "process_snapshot_failures": sampler.snapshot_failures,
+            "pressure_missing_samples": sampler.pressure_missing_samples,
             "cpu_seconds_observed": cpu_seconds(sampler),
-            "pressure_warning_duration_ms": round(sampler.pressure_warning_samples * SAMPLE_INTERVAL_S * 1000.0, 1),
+            "pressure_warning_duration_ms": (
+                round(sampler.pressure_warning_seconds * 1000.0, 1)
+                if sampler.samples >= 2 and sampler.pressure_counts and not sampler.pressure_missing_samples
+                and not sampler.snapshot_failures else None
+            ),
             "pressure_raw_counts": sampler.pressure_counts,
+            "responsiveness_p50_ms": p50,
             "responsiveness_p95_ms": p95,
+            "responsiveness_p99_ms": p99,
             "responsiveness_probe_samples": probe_samples,
             "swap_used_after_bytes": swap_after,
             "artifact_ok": all(successes),
@@ -935,7 +1043,7 @@ def main(argv=None):
         "cache_mode": args.cache_mode,
         "artifact": args.artifact,
         "pinned_fixture": "fixtures/real-toolchain/rn-expo-app@HEAD",
-        "harness_version": 2,
+        "harness_version": 3,
         "gradle_tuned_args": ["--parallel", "--max-workers=2", "--build-cache"],
         "gradle_tuned_env": {"GRADLE_OPTS": "-Xmx768m -Dorg.gradle.workers.max=2"},
         "hope_admission_memory_cap_mb": 3072,
@@ -944,9 +1052,9 @@ def main(argv=None):
         "agp": "8.12.0",
         "kotlin_gradle_plugin": "2.2.21",
         "gradle_wrapper": "8.14",
-        "memory_accounting": "sum RSS of build process tree sampled every 100ms; excludes coordinator, policy worker and probe",
-        "pressure_definition": "kernel pressure level >= 2 sampled every 100ms; null on non-macOS",
-        "responsiveness_definition": "p95 scheduling lateness of 20ms sleep probe on same machine",
+        "memory_accounting": "legacy build-tree RSS and candidate attributable RSS; sampling interval 100ms plus ps overhead; see benchmarks/README.md for exclusions",
+        "pressure_definition": "monotonic elapsed time between valid kernel pressure readings whose starting level is >= 2; null if incomplete",
+        "responsiveness_definition": "p50/p95/p99 scheduling lateness of 20ms sleep probe on same machine; not UI latency",
         "unsupported_metrics": ["disk_io_bytes", "energy_joules"],
     })
     (out_dir / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True) + "\n")

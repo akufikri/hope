@@ -61,5 +61,7 @@ jobs:
         run: /bin/bash tests/e2e_cli.sh
       - name: Linux e2e extended admin commands
         run: /bin/bash tests/e2e_admin.sh
+      - name: Benchmark harness and CLI tests
+        run: /bin/bash tests/e2e_benchmark.sh
       - name: Linux installer smoke
         run: /bin/bash tests/e2e_install.sh

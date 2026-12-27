@@ -48,6 +48,7 @@ def main():
                 "duration_ms": round(duration_ms, 3),
                 "p50_ms": round(percentile(samples_ms, 0.50), 3) if samples_ms else None,
                 "p95_ms": round(percentile(samples_ms, 0.95), 3) if samples_ms else None,
+                "p99_ms": round(percentile(samples_ms, 0.99), 3) if samples_ms else None,
                 "max_ms": round(max(samples_ms), 3) if samples_ms else None,
             },
             separators=(",", ":"),
