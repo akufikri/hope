@@ -233,6 +233,15 @@ hope cache stats|clear
   object with `stopped`, `started`, `pid`, `socket`, `stop`, `start`.
 - `verify PATH` / `artifacts verify PATH` call `artifact.verify` (official
   `apksigner`/`jarsigner`); verification rejection exits 5, missing toolchain 3.
+- Extended P1/P2 commands are parsed by the Blood CLI and executed by the Rust
+  `hope-admin` helper (`HOPE_ADMIN_BIN`, repo build, or PATH): `adapters`,
+  `projects`, `config`, `artifacts`, `recovery`, `security`, `completion`,
+  `update`, `experimental`, `profile`, plus extra subcommands on `sessions`,
+  `governor`, `scheduler`, `hardware`, `cache`, `toolchain`, `daemon`, `logs`,
+  and `benchmark`. Read-only queries use SQLite read-only; mutations call
+  coordinator IPC (`session.set_priority`, `events.prune`, `recovery.cleanup`,
+  `cache.gc`, `governor.reset`). Local config/projects files are private JSON
+  under the Hope home.
 - `build --auto-cancel-on-critical` stores the session opt-in flag for the
   coordinator's Critical-pressure low-priority auto-cancel policy; it has no
   effect unless the coordinator runs with `--critical-autocancel-grace-ms > 0`.

@@ -118,6 +118,7 @@ End-to-end harnesses from the repository root:
 ./tests/e2e_benchmark.sh     # benchmark dry-run, parser, harness unit tests (no SDK needed)
 ./tests/e2e_top.sh           # OpenTUI hope top PTY/headless dashboard checks with fake toolchain
 ./tests/e2e_cli.sh           # expanded CLI commands against real coordinator
+./tests/e2e_admin.sh         # P1/P2 extended commands via hope-admin + real coordinator
 ./tests/e2e_install.sh       # one-command installer isolated prefix/home smoke test
 ./tests/e2e_cache.sh         # verified-artifact cache hit/miss/tamper/clear checks
 ```
@@ -289,8 +290,8 @@ fixtures/           Fake toolchain (SDK/JDK/flutter/apksigner/jarsigner), fake
                     RN/Expo/Flutter/Kotlin projects and fake policy workers
 benchmarks/         reproducible benchmark harness, probe and harness tests
 scripts/            fetch-opentui.sh (pinned OpenTUI native library downloader)
-tests/              e2e_core/full/real_toolchain/benchmark/top/cache/cli/install harnesses
-docs/               Local design documents (ignored by git in this repo state)
+tests/              e2e_core/full/real_toolchain/benchmark/top/cache/cli/admin/install harnesses
+docs/               Tracked design documents (see Design docs)
 ```
 
 ## Verification
@@ -388,6 +389,18 @@ React Native/Expo JS bundling and real Flutter builds remain unverified.
   vs B1 and peak RSS was higher; swap growth could not be demonstrated on a
   zero-swap baseline. Public release and H14 private alpha remain blocked
   pending a scope/pivot decision; disk I/O and energy are reported as null.
+- **Extended commands:** P1/P2 admin groups (`adapters`, `projects`, `config`,
+  `artifacts`, `recovery`, `security`, `logs export/prune`, `daemon logs/gc`,
+  `cache inspect/list/verify/prune/gc`, `sessions attach/retry/priority/history/export`,
+  `governor inspect/history/explain/reset`, `scheduler decisions/fairness/policy/simulate/graph`,
+  `hardware processes`, `benchmark report/compare/export`, `profile`, `toolchain inspect/set/install`,
+  `completion`, `update`, `experimental`) are routed by the Blood CLI to the
+  Rust `hope-admin` helper (`core/rust/crates/coordinator/src/bin/hope-admin.rs`).
+  Read-only state inspection is SQLite read-only; mutations use coordinator IPC.
+  Remaining honest limits: `sessions prune`/`artifacts prune` are dry-run/safe
+  candidates (no destructive deletion), `cache export/import` transfers metadata
+  manifests (not object bytes), `cache set` requires coordinator restart, and
+  Gradle task graphs remain opaque (issue #15).
 - **Not implemented yet:** Windows support, H14 private alpha, and the proposed
   CI/TUI `init` file workflow.
 

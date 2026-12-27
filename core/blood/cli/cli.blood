@@ -124,6 +124,7 @@ pub enum Command {
     Top { args: TopArgs }
     CacheStats
     CacheClear
+    Admin { command: str, args: Vec<str> }
     Unsupported { name: str, reason: str }
 }
 
@@ -657,6 +658,43 @@ fn parse_benchmark(args: Vec<str>, start: u64) -> BenchmarkArgs fails { CliError
     BenchmarkArgs { baseline, workload, repetitions, seed, cache_mode, artifact, out, dry_run }
 }
 
+fn admin_route(cmd: str, parts: Vec<str>) -> Option<Command> {
+    let rest: Vec<str> = []
+    let pi: u64 = 1
+    while pi < parts.len() {
+        rest.push(parts[pi].clone())
+        pi += 1
+    }
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let direct: bool = cmd == "adapters" || cmd == "projects" || cmd == "artifacts" || cmd == "recovery" || cmd == "config" || cmd == "security" || cmd == "experimental" || cmd == "completion" || cmd == "update" || cmd == "profile"
+    let group: bool = if cmd == "sessions" {
+        sub == "attach" || sub == "retry" || sub == "priority" || sub == "history" || sub == "prune" || sub == "export"
+    } else if cmd == "governor" {
+        sub == "inspect" || sub == "history" || sub == "explain" || sub == "reset"
+    } else if cmd == "scheduler" {
+        sub == "decisions" || sub == "fairness" || sub == "policy" || sub == "simulate" || sub == "graph" || sub == "critical-path"
+    } else if cmd == "hardware" {
+        sub == "processes"
+    } else if cmd == "cache" {
+        sub == "inspect" || sub == "list" || sub == "verify" || sub == "prune" || sub == "set" || sub == "gc" || sub == "export" || sub == "import"
+    } else if cmd == "toolchain" {
+        sub == "inspect" || sub == "set" || sub == "install"
+    } else if cmd == "daemon" {
+        sub == "logs" || sub == "gc"
+    } else if cmd == "benchmark" {
+        sub == "compare" || sub == "report" || sub == "export"
+    } else if cmd == "logs" {
+        sub == "export" || sub == "prune"
+    } else {
+        false
+    }
+    if direct || group {
+        .Some(Command.Admin { command: cmd.clone(), args: rest })
+    } else {
+        .None
+    }
+}
+
 /// Parses CLI arguments (excluding argv[0]). Pure: no filesystem or env access.
 pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
     let home: Option<str> = .None
@@ -696,6 +734,10 @@ pub fn parse_args(args: Vec<str>) -> Parsed fails { CliError } {
     if want_version { return Parsed { global, command: Command.Version } }
     if parts.len() == 0 { fail usage("missing command\n${usage_text()}") }
     let cmd: str = parts[0].clone()
+    match admin_route(cmd.clone(), parts.clone()) {
+        .Some(command) => return Parsed { global, command },
+        .None => (),
+    }
     let command: Command = if cmd == "help" {
         Command.Help
     } else if cmd == "doctor" {

@@ -59,5 +59,7 @@ jobs:
         run: /bin/bash tests/e2e_top.sh
       - name: Linux e2e CLI commands
         run: /bin/bash tests/e2e_cli.sh
+      - name: Linux e2e extended admin commands
+        run: /bin/bash tests/e2e_admin.sh
       - name: Linux installer smoke
         run: /bin/bash tests/e2e_install.sh

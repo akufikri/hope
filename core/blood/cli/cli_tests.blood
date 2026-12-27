@@ -312,7 +312,10 @@ test "reference CLI commands parse plan logs daemon scheduler toolchain hardware
     }
     assert parse_err(args(["logs", "--tail", "0"])).contains("greater than zero")
     assert parse_args(args(["toolchain", "list"]))?.command is .ToolchainReport { subject: .None }
-    assert parse_args(args(["toolchain", "inspect", "android"]))?.command is .ToolchainReport { subject: .Some("android") }
+    match parse_args(args(["toolchain", "inspect", "android"]))?.command {
+        .Admin { command, args } => { assert command == "toolchain"; assert args[0] == "inspect" },
+        _ => assert false,
+    }
     assert parse_args(args(["hardware", "pressure"]))?.command is .HardwareSnapshot { view: "pressure" }
     assert parse_args(args(["daemon", "ping"]))?.command is .DaemonPing
     assert parse_args(args(["daemon", "status"]))?.command is .DaemonStatus
@@ -320,7 +323,10 @@ test "reference CLI commands parse plan logs daemon scheduler toolchain hardware
     assert parse_args(args(["daemon", "stop"]))?.command is .DaemonStop
     assert parse_args(args(["daemon", "restart"]))?.command is .DaemonRestart
     assert parse_args(args(["verify", "/tmp/a.apk"]))?.command is .Verify { path: "/tmp/a.apk" }
-    assert parse_args(args(["artifacts", "verify", "/tmp/a.aab"]))?.command is .Verify { path: "/tmp/a.aab" }
+    match parse_args(args(["artifacts", "verify", "/tmp/a.aab"]))?.command {
+        .Admin { command, args } => { assert command == "artifacts"; assert args[0] == "verify" },
+        _ => assert false,
+    }
     match parse_args(args(["tui", "--once"]))?.command {
         .Top { args } => assert args.once,
         _ => assert false,
@@ -330,7 +336,10 @@ test "reference CLI commands parse plan logs daemon scheduler toolchain hardware
         _ => assert false,
     }
     assert parse_err(args(["daemon", "bogus"])).contains("unknown daemon subcommand")
-    assert parse_err(args(["toolchain", "inspect"])).contains("requires NAME")
+    match parse_args(args(["toolchain", "inspect"]))?.command {
+        .Admin { command, args } => { assert command == "toolchain"; assert args[0] == "inspect" },
+        _ => assert false,
+    }
 }
 
 test "socket resolution precedence and defaults" {
@@ -381,6 +390,47 @@ test "response parsing validates version, request id and result/error exclusivit
         false
     } catch { CliError.Coordinator { message } => message.contains("malformed"), _ => false }
     assert bad_both
+}
+
+test "extended command groups route to admin helper" {
+    match parse_args(args(["adapters", "list"]))?.command {
+        .Admin { command, args } => {
+            assert command == "adapters"
+            assert args.len() == 1
+            assert args[0] == "list"
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["config", "set", "appearance.theme", "light"]))?.command {
+        .Admin { command, args } => {
+            assert command == "config"
+            assert args.len() == 3
+            assert args[2] == "light"
+        },
+        _ => assert false,
+    }
+    match parse_args(args(["sessions", "retry", "s-1"]))?.command {
+        .Admin { command, args } => { assert command == "sessions"; assert args[0] == "retry" },
+        _ => assert false,
+    }
+    match parse_args(args(["governor", "history"]))?.command {
+        .Admin { command, args } => { assert command == "governor"; assert args[0] == "history" },
+        _ => assert false,
+    }
+    match parse_args(args(["cache", "verify"]))?.command {
+        .Admin { command, args } => { assert command == "cache"; assert args[0] == "verify" },
+        _ => assert false,
+    }
+    match parse_args(args(["benchmark", "compare", "a", "b"]))?.command {
+        .Admin { command, args } => { assert command == "benchmark"; assert args[0] == "compare"; assert args.len() == 3 },
+        _ => assert false,
+    }
+    match parse_args(args(["toolchain", "inspect", "android"]))?.command {
+        .Admin { command, args } => { assert command == "toolchain"; assert args[0] == "inspect" },
+        _ => assert false,
+    }
+    assert parse_args(args(["sessions", "inspect", "s-1"]))?.command is .SessionsInspect { id: "s-1" }
+    assert parse_args(args(["toolchain", "list"]))?.command is .ToolchainReport { subject: .None }
 }
 
 test "verification failure detection from events" {

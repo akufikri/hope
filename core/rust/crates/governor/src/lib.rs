@@ -889,6 +889,60 @@ impl Governor {
     /// Applies an explicit runtime policy update (`governor.set`). Active
     /// reservations are preserved; a change that would lower capacity below
     /// reserved memory/CPU is rejected without mutating state or generation.
+    /// Resets runtime policy overrides to `GovernorConfig::default()` while
+    /// preserving active reservations (rejects if defaults cannot hold them).
+    pub fn reset_policy(&self) -> Result<PolicyUpdateOutcome, GovernorError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next_config = GovernorConfig::default();
+        if next_config == inner.config {
+            return Ok(PolicyUpdateOutcome {
+                snapshot: Self::snapshot_locked(&inner),
+                changed: false,
+            });
+        }
+        let next_capacity = Capacity::compute(&next_config, &inner.inputs);
+        let reserved_memory = inner
+            .reservations
+            .values()
+            .filter(|e| e.active)
+            .map(|e| e.reservation.memory_bytes)
+            .fold(0u64, u64::saturating_add);
+        let reserved_cpu = inner
+            .reservations
+            .values()
+            .filter(|e| e.active)
+            .map(|e| e.reservation.cpu_units)
+            .fold(0u32, u32::saturating_add);
+        let memory_capacity = next_capacity.memory_bytes;
+        let cpu_capacity = next_capacity.cpu_units;
+        let memory_exceeded = match memory_capacity {
+            Some(cap) => reserved_memory > cap,
+            None => reserved_memory > 0,
+        };
+        let cpu_exceeded = match cpu_capacity {
+            Some(cap) => reserved_cpu > cap,
+            None => reserved_cpu > 0,
+        };
+        if memory_exceeded || cpu_exceeded {
+            return Err(GovernorError::ReservationsExceedCapacity {
+                reserved_memory_bytes: reserved_memory,
+                memory_capacity,
+                reserved_cpu_units: reserved_cpu,
+                cpu_capacity,
+            });
+        }
+        inner.config = next_config;
+        inner.capacity = next_capacity;
+        inner.disk_capacity_bytes = inner
+            .disk_available_bytes
+            .map(|available| available.saturating_sub(inner.config.disk_reserve_bytes));
+        inner.generation += 1;
+        Ok(PolicyUpdateOutcome {
+            snapshot: Self::snapshot_locked(&inner),
+            changed: true,
+        })
+    }
+
     pub fn apply_policy_update(
         &self,
         update: &GovernorPolicyUpdate,
