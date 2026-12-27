@@ -316,7 +316,8 @@ The coordinator default is `--gradle-tuning tuned` for Gradle-backed plans
 (RN/Expo and Kotlin; Flutter plans are unchanged). It appends
 `--parallel --max-workers=N --build-cache` and sets
 `GRADLE_OPTS=-Xmx768m -Dorg.gradle.workers.max=N` at launch without modifying
-project files. Configure with coordinator flags `--gradle-tuning tuned|off`,
+project files. These options target the Gradle launcher; the build daemon and
+workers may use different JVM settings. Configure with coordinator flags `--gradle-tuning tuned|off`,
 `--gradle-max-workers N` (1..=64, default 2), and `--gradle-jvm-xmx-mib MB`
 (256..=8192, default 768). The tuning key, effective args and plan environment
 are included in plan fingerprints and verified-artifact cache keys.

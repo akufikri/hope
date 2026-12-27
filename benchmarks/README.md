@@ -32,7 +32,7 @@ dry-run are covered by `tests/e2e_benchmark.sh`.
 | ID | Condition | What runs |
 |---|---|---|
 | B0 | default-gradle | direct `gradlew :app:assembleRelease`, default options, projects sequential |
-| B1 | tuned-concurrent | tuned Gradle (`--parallel --max-workers=2 --build-cache`, JVM `-Xmx768m`), projects concurrent |
+| B1 | tuned-concurrent | tuned Gradle (`--parallel --max-workers=2 --build-cache`, launcher `GRADLE_OPTS=-Xmx768m`), projects concurrent |
 | B2 | tuned-sequential | same tuned Gradle options, projects sequential |
 | B3 | rust-only | Legacy Hope coordinator with policy worker disabled and `--gradle-tuning off` |
 | B4 | blood-rust | Legacy Hope coordinator with Blood policy worker and `--gradle-tuning off` |
@@ -41,8 +41,11 @@ dry-run are covered by `tests/e2e_benchmark.sh`.
 
 All Gradle invocations include `--no-daemon` so build JVMs are attributable to
 the sample and no Gradle daemon outlives a run. This is a deliberate accounting
-choice; B0 is "default Gradle" modulo that isolation flag. B1's JVM heap cap
-is 768 MiB, not a hard total RSS limit.
+choice; B0 is "default Gradle" modulo that isolation flag. B1 passes
+`-Xmx768m` in `GRADLE_OPTS` to the launcher; this does not establish the build
+daemon or worker heap. A local Gradle 8.14/JDK 17 fixture run used a separate
+single-use build daemon with `-Xmx512m`, as shown by `--info`. Effective JVM
+arguments must be captured per run; no JVM heap is a hard total RSS limit.
 
 ## Workloads and cache conditions
 

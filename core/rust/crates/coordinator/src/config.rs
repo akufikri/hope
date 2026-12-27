@@ -70,9 +70,10 @@ OPTIONS:
                                    sessions after this Critical-pressure grace period
                                    (default: 0 disabled; never cancels normal/high)
     --gradle-tuning tuned|off      Gradle launch policy (default: tuned: --parallel,
-                                   --build-cache, bounded workers/heap; off = default Gradle)
+                                   --build-cache, bounded workers; off = default Gradle)
     --gradle-max-workers N         Tuned Gradle worker bound, 1..=64 (default: 2)
-    --gradle-jvm-xmx-mib MB        Tuned Gradle JVM max heap, 256..=8192 (default: 768)
+    --gradle-jvm-xmx-mib MB        Gradle launcher GRADLE_OPTS heap, 256..=8192 (default: 768);
+                                   build daemon and workers may use different JVM settings
     -h, --help                     Print this help
     -V, --version                  Print version
 
