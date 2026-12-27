@@ -72,6 +72,23 @@ Fixtures are pinned to the repository `HEAD` at capture time. AGP 8.12.0,
 Kotlin plugin 2.2.21, Gradle wrapper 8.14 and Android SDK 36 are fixed in the
 fixture/protocol. Gradle wrapper generation uses the installed Gradle binary.
 
+## Synthetic IPC probe
+
+With a running local coordinator, measure `hello` round trips at several request
+sizes without running a build:
+
+```sh
+python3 benchmarks/ipc_probe.py --socket "$HOME/.hope/run/coordinator.sock" --count 100 --payload-bytes 0
+python3 benchmarks/ipc_probe.py --socket "$HOME/.hope/run/coordinator.sock" --count 100 --payload-bytes 1024
+python3 benchmarks/ipc_probe.py --socket "$HOME/.hope/run/coordinator.sock" --count 100 --payload-bytes 16384
+```
+
+The output separates client JSON encode/decode from the socket round trip and
+reports p50/p95/p99 and payload sizes. Each run uses one persistent connection.
+The synthetic `hello` method does not exercise policy or build execution and
+cannot establish critical-path IPC overhead or the 1% gate. The probe returns
+`critical_path_overhead_percent: null` rather than inferring that value.
+
 ## Measurements and accounting
 
 - **Makespan**: wall time from launching the sample's builds until all builds
