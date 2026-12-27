@@ -1043,7 +1043,7 @@ def main(argv=None):
         "cache_mode": args.cache_mode,
         "artifact": args.artifact,
         "pinned_fixture": "fixtures/real-toolchain/rn-expo-app@HEAD",
-        "harness_version": 2,
+        "harness_version": 3,
         "gradle_tuned_args": ["--parallel", "--max-workers=2", "--build-cache"],
         "gradle_tuned_env": {"GRADLE_OPTS": "-Xmx768m -Dorg.gradle.workers.max=2"},
         "hope_admission_memory_cap_mb": 3072,
@@ -1052,9 +1052,9 @@ def main(argv=None):
         "agp": "8.12.0",
         "kotlin_gradle_plugin": "2.2.21",
         "gradle_wrapper": "8.14",
-        "memory_accounting": "sum RSS of build process tree sampled every 100ms; excludes coordinator, policy worker and probe",
-        "pressure_definition": "kernel pressure level >= 2 sampled every 100ms; null on non-macOS",
-        "responsiveness_definition": "p95 scheduling lateness of 20ms sleep probe on same machine",
+        "memory_accounting": "legacy build-tree RSS and candidate attributable RSS; sampling interval 100ms plus ps overhead; see benchmarks/README.md for exclusions",
+        "pressure_definition": "monotonic elapsed time between valid kernel pressure readings whose starting level is >= 2; null if incomplete",
+        "responsiveness_definition": "p50/p95/p99 scheduling lateness of 20ms sleep probe on same machine; not UI latency",
         "unsupported_metrics": ["disk_io_bytes", "energy_joules"],
     })
     (out_dir / "environment.json").write_text(json.dumps(environment, indent=2, sort_keys=True) + "\n")
