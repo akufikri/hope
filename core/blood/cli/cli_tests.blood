@@ -57,6 +57,31 @@ test "build defaults and flags parse" {
     }
 }
 
+test "build accepts --debug and --release shorthand" {
+    let p = parse_args(args(["build", "--apk", "--debug"]))?
+    match p.command {
+        .Build { args } => {
+            assert args.artifact == "apk"
+            match args.variant {
+                .Some(v) => assert v == "debug",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let p2 = parse_args(args(["build", "--aab", "--release"]))?
+    match p2.command {
+        .Build { args } => {
+            assert args.artifact == "aab"
+            match args.variant {
+                .Some(v) => assert v == "release",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
 test "global options work before and after command" {
     let p = parse_args(args(["--home", "/tmp/h1", "doctor"]))?
     assert p.global.home is .Some("/tmp/h1")
