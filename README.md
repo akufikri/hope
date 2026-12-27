@@ -47,7 +47,8 @@ The design set lives in [`docs/`](docs/): [PRD](docs/PRD.md),
 [BENCHMARK-SPEC](docs/BENCHMARK-SPEC.md), [CLI-SPEC](docs/CLI-SPEC.md),
 [IPC-PROTOCOL](docs/IPC-PROTOCOL.md), [DATABASE-DESIGN](docs/DATABASE-DESIGN.md),
 [SECURITY](docs/SECURITY.md), [TESTING-STRATEGY](docs/TESTING-STRATEGY.md),
-and [BLOOD-FEASIBILITY-RESULT](docs/BLOOD-FEASIBILITY-RESULT.md). Targets
+[BLOOD-FEASIBILITY-RESULT](docs/BLOOD-FEASIBILITY-RESULT.md), and the
+[private-alpha onboarding/feedback kit](docs/PRIVATE-ALPHA.md). Targets
 and measurements marked proposed remain provisional until linked evidence is
 committed.
 
