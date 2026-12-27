@@ -224,6 +224,31 @@ def process_tree_rss(snapshot, root_pid):
     return sum(entry["rss"] for entry in snapshot if entry["pid"] in pids)
 
 
+def sample_idle_tree(root_pid, count=11, interval=SAMPLE_INTERVAL_S):
+    """Sample a coordinator tree between builds; fail closed on missing snapshots."""
+    rss_values = []
+    process_counts = []
+    for index in range(count):
+        snapshot = ps_snapshot()
+        if snapshot is None:
+            return None
+        rss = process_tree_rss(snapshot, root_pid)
+        if rss is None:
+            return None
+        rss_values.append(rss)
+        process_counts.append(len(descendants(snapshot, root_pid)) + 1)
+        if index + 1 < count:
+            time.sleep(interval)
+    return {
+        "samples": count,
+        "interval_ms": interval * 1000.0,
+        "rss_median_bytes": statistics.median(rss_values),
+        "rss_peak_bytes": max(rss_values),
+        "process_count_min": min(process_counts),
+        "process_count_max": max(process_counts),
+    }
+
+
 class Sampler(threading.Thread):
     """Polls build process-tree RSS/CPU and system pressure while a sample runs."""
 
@@ -850,6 +875,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
             raise BenchError(4, "could not capture baseline process snapshot")
         startup_tree_rss = process_tree_rss(baseline_snapshot, coord.pid)
         baseline_pids = descendants(baseline_snapshot, coord.pid)
+        idle_before = sample_idle_tree(coord.pid)
         env = os.environ.copy()
         env["ANDROID_HOME"] = tc["sdk"]
         env["ANDROID_SDK_ROOT"] = tc["sdk"]
@@ -939,6 +965,7 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
                 sid = None
             successes.append(ok)
         verification_finished = time.perf_counter()
+        idle_after = sample_idle_tree(coord.pid)
         queue_ms = float(sum(queue_times)) if queue_times else 0.0
         return {
             "condition": cond,
@@ -956,6 +983,8 @@ def run_hope_sample(tc, bins, cond, sample_dir, template, args, out_dir):
                 sampler.peak_attributable_rss_bytes if sampler.peak_rss_bytes is not None else None
             ),
             "hope_startup_tree_rss_bytes": startup_tree_rss,
+            "hope_idle_before": idle_before,
+            "hope_idle_after": idle_after,
             "hope_peak_coordinator_tree_rss_bytes": sampler.peak_root_tree_rss_bytes,
             "peak_probe_rss_bytes": sampler.peak_probe_rss_bytes,
             "peak_managed_processes": sampler.peak_pids,
