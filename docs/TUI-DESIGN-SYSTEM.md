@@ -1,0 +1,2 @@
+# Terminal interface
+Optional P1 TUI, no GUI or browser runtime. Display active sessions, queue reason, estimated versus observed memory, pressure state, CPU, elapsed time and artifact result. Use text labels alongside color; support monochrome, NO_COLOR, narrow terminals and keyboard navigation. Refresh at bounded frequency; no busy polling. Unknown metrics show N/A, never zero. Progress is indeterminate unless toolchain exposes reliable completion data. Cancellation requires confirmation in interactive mode. TUI failure must not stop build.

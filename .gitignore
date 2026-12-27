@@ -1,4 +1,3 @@
-docs/*
 core/rust/target/
 core/blood/**/target/
 core/blood/spike/target/

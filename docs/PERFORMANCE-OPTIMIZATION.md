@@ -1,0 +1,2 @@
+# Performance engineering
+Optimize measured bottlenecks, not language choice. Prioritize stability, memory, incremental reuse, then speed. Limit worker counts and JVM heap using supported settings; do not equate heap cap with total RSS. Avoid duplicate daemon startup, excessive polling, unbounded logs and cache compression under pressure. Compare native coordinator overhead with Rust-only baseline. Profile CPU, allocations, IPC and filesystem costs before changing implementation. Keep cold/warm results separate; publish trade-offs and regressions. No speed guarantee.
